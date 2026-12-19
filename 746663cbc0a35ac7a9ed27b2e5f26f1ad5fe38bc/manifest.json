@@ -1,0 +1,17 @@
+{
+  "generatedAt": "2026-12-19T11:45:56.966Z",
+  "candidate": {
+    "commit": "746663cbc0a35ac7a9ed27b2e5f26f1ad5fe38bc",
+    "version": "1.7.0"
+  },
+  "baseline": {
+    "commit": "4dd14d612fd37d89ffbbc977959f572395c4eec8",
+    "version": "1.6.0"
+  },
+  "upstreamUrl": "https://github.com/pixel-agents-hq/pixel-agents",
+  "changed": 0,
+  "failed": 0,
+  "shown": 0,
+  "cap": 50,
+  "layouts": {}
+}
