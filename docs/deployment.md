@@ -277,7 +277,8 @@ gh run download <run-id> -D backup   # writes backup/<artifact name>/backup.zip
 (`DISCORD_ADMIN_IDS`), and the site has no page for it, so send it from the browser console:
 
 1. Log in as an admin on the site whose API you are restoring into.
-2. Open the developer tools console, paste this, and press Enter:
+2. Open the developer tools console, paste this, and press Enter. The browser may first ask
+   you to type `allow pasting`:
 
    ```js
    {
@@ -294,7 +295,7 @@ gh run download <run-id> -D backup   # writes backup/<artifact name>/backup.zip
        };
        window.dispatchEvent(new Event('focus'));
        window.fetch = realFetch;
-       if (!authorization) return console.error('Not logged in: nothing was sent.');
+       if (!authorization) return console.error('No access token seen, nothing was sent. Log in and try again.');
 
        const url = me.replace(/me$/, 'admin/backup/import?reason=restore');
        if (!confirm(`Import ${input.files[0].name} into ${new URL(url).host}?`)) return;
@@ -321,12 +322,14 @@ The console prints the status and a report, such as
   `200` alone does not mean that everything was restored.
 - All zero and nothing failed means the wrong zip. The one GitHub's website downloads has
   `backup.zip` inside it: unpack that first.
+- `401` means the token expired: reload the page and paste again. `403` means the account is
+  not an admin, or not a member of the configured Discord server.
 
 What the import does:
 
 - **It matches by slug and overwrites** content, title, description, author, tags and
-  visibility. Anything edited since the backup is lost, and a layout deleted since comes back.
-  Layouts that are not in the zip stay as they are. Repeating an import is safe.
+  visibility. Anything edited since the backup is lost, and a layout deleted
+  or hidden since comes back. Layouts that are not in the zip stay as they are. Repeating an import is safe.
 - **It does not restore `createdAt`.** New layouts get the time of the import.
 - **It covers only layouts.** Custom assets, soundtracks, users, reports and the audit log are
   not in the backup. Those need a dump of the database (`pg_dump`).
