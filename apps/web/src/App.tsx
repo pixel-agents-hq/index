@@ -8,6 +8,7 @@ import { AssetsGallery } from './routes/AssetsGallery';
 import { AssetSubmitPage } from './routes/AssetSubmitPage';
 import { AuditLogPage } from './routes/AuditLogPage';
 import { AuthorPage } from './routes/AuthorPage';
+import { BackupPage } from './routes/BackupPage';
 import { CharacterDesignerPage } from './routes/CharacterDesignerPage';
 import { DeveloperPage } from './routes/DeveloperPage';
 import { Home } from './routes/Home';
@@ -89,6 +90,14 @@ export function App() {
           element={
             <RequireAuth role="admin">
               <AuditLogPage />
+            </RequireAuth>
+          }
+        />
+        <Route
+          path="admin/backup"
+          element={
+            <RequireAuth role="admin">
+              <BackupPage />
             </RequireAuth>
           }
         />

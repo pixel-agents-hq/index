@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 
 import { ApiError } from '../api/client';
 import { getAdminUsers } from '../api/moderationClient';
@@ -107,6 +108,10 @@ export function AdminPage() {
       <h1 className="font-display text-2xl text-ink">Pixel Index users</h1>
       <p className="mt-1 text-sm text-muted">
         Read-only accounts which have interacted with this index. Capabilities are managed through Discord.
+      </p>
+      <p className="mt-2 text-sm">
+        <Link to="/admin/backup" className="text-accent">Backups</Link>
+        <span className="text-muted"> — download the current state, or restore a backup.</span>
       </p>
 
       <form

@@ -291,62 +291,39 @@ gh run list --workflow backup.yml --status success
 gh run download <run-id> -D backup   # writes backup/<artifact name>/backup.zip
 ```
 
-`POST /api/v1/admin/backup/import` takes that `backup.zip`. It needs the session of an admin
-(`DISCORD_ADMIN_IDS`), and the site has no page for it, so send it from the browser console:
+The page for it is **`/admin/backup`** on the site, linked from the admin page. It needs the
+session of an admin (`DISCORD_ADMIN_IDS`): anyone else is turned away, and the API behind it,
+`POST /api/v1/admin/backup/import`, refuses them too.
 
-1. Log in as an admin on the site whose API you are restoring into.
-2. Open the developer tools console, paste this, and press Enter. The browser may first ask
-   you to type `allow pasting`:
+1. Log in as an admin on the site whose API you are restoring into, and open **Admin → Backups**.
+2. Press **Download current backup** first, so that you can go back to the present state. It can
+   take a minute.
+3. Pick `backup.zip`. Before anything is sent, the page shows which server it goes to, the date
+   of the backup, and how many layouts, custom assets and soundtracks it holds. Check the server.
+4. Read the warning, tick the box to confirm, optionally give a reason for the history (the audit
+   log), and press **Import into …**. Keep the page open until the result appears; a second
+   import cannot be started while one runs.
 
-   ```js
-   {
-     const input = Object.assign(document.createElement('input'), { type: 'file', accept: '.zip' });
-     input.style = 'position:fixed;top:0;left:0;z-index:99999;padding:1em;background:#fff;color:#000';
-     input.onchange = async () => {
-       input.remove();
-       // On focus the page calls /me with its current access token. Read it from that call.
-       const realFetch = window.fetch;
-       let me, authorization;
-       window.fetch = (url, init) => {
-         if (String(url).endsWith('/api/v1/me')) [me, authorization] = [url, init.headers.authorization];
-         return realFetch(url, init);
-       };
-       window.dispatchEvent(new Event('focus'));
-       window.fetch = realFetch;
-       if (!authorization) return console.error('No access token seen, nothing was sent. Log in and try again.');
+The result lists, for layouts, custom assets and soundtracks, how many were created and updated,
+and every entry that failed with its reason:
 
-       const url = me.replace(/me$/, 'admin/backup/import?reason=restore');
-       if (!confirm(`Import ${input.files[0].name} into ${new URL(url).host}?`)) return;
-       const headers = { authorization, 'content-type': 'application/zip' };
-       const response = await fetch(url, { method: 'POST', headers, body: input.files[0] });
-       console.log(response.status, await response.text());
-     };
-     document.body.append(input);
-   }
-   ```
+- The API answers `200` even when some entries failed. The page says "Not everything was
+  restored" then; the other entries are still imported. Repeating the import after fixing the
+  cause is safe.
+- "Nothing was imported" means the wrong zip, or a backup with nothing in it.
+- "Only the layouts were restored" means the API is too old to import custom assets and
+  soundtracks.
 
-3. Click the file input that appears in the top left corner, pick `backup.zip`, and check the
-   host in the prompt before you confirm.
+The page explains the common problems before or instead of importing:
 
-The snippet uses the page's own access token and never displays it. That token lasts 15
-minutes by default, and the page renews it. Do not copy tokens out of the browser. Do not
-spend the stored refresh token either: it rotates on use, so that would log you out.
-
-The console prints the status and a report, such as
-`200 {"schemaVersion":2,"created":3,"updated":1,"failed":[],"assets":{"created":2,"updated":0,"failed":[]},"soundtracks":{"created":1,"updated":0,"failed":[]}}`:
-
-- `created` and `updated` count the layouts that were new and the ones that were overwritten.
-- `failed` lists each rejected layout with the reason. The others are still imported, so a
-  `200` alone does not mean that everything was restored.
-- `assets` and `soundtracks` say the same about custom assets and soundtracks. If they are
-  missing, the API is too old and imported only the layouts.
-- All zero and nothing failed means the wrong zip. The one GitHub's website downloads has
-  `backup.zip` inside it: unpack that first.
-- `400` with a message about the version means the backup comes from a newer API than this
-  one. Nothing was imported: update the API first.
-- `413` means the zip is larger than `MAX_IMPORT_BYTES`.
-- `401` means the token expired: reload the page and paste again. `403` means the account is
+- **GitHub's download.** The zip GitHub's website downloads for an artifact has `backup.zip`
+  inside it. The page refuses it: unpack it first. `gh run download` writes `backup.zip` itself.
+- **A backup from a newer API.** The API refuses it and nothing is imported: update the API first.
+- **Too large.** The zip is larger than `MAX_IMPORT_BYTES`. Raise it on the API.
+- **Session expired.** Reload the page and log in again. **Not an admin** means the account is
   not an admin, or not a member of the configured Discord server.
+- **The connection was lost.** A proxy in front of the API can give up on a very large or slow
+  import. It may have run in part: check the history, then repeat it.
 
 What the import does:
 

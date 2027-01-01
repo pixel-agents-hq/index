@@ -63,6 +63,12 @@ describe('AdminPage', () => {
     expect(screen.queryByRole('button', { name: /block/i })).not.toBeInTheDocument();
   });
 
+  it('links to the backup page', async () => {
+    stubFetch();
+    renderPage();
+    expect(await screen.findByRole('link', { name: 'Backups' })).toHaveAttribute('href', '/admin/backup');
+  });
+
   it('sends username and capability filters to the new admin endpoint', async () => {
     stubFetch();
     renderPage();
