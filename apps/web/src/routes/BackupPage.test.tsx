@@ -36,7 +36,7 @@ async function backupZip(options: BackupOptions = {}): Promise<File> {
   return new File([backupBytes(options)], 'backup.zip', { type: 'application/zip' });
 }
 
-interface BackupOptions { version?: 1 | 2 | 3; manifest?: boolean; omitted?: number }
+interface BackupOptions { version?: 1 | 2 | 3 | null; manifest?: boolean; omitted?: number }
 
 function backupBytes(options: BackupOptions): ArrayBuffer {
   const { version = 2, manifest = true, omitted = 0 } = options;
@@ -44,10 +44,10 @@ function backupBytes(options: BackupOptions): ArrayBuffer {
   if (manifest) {
     zip['manifest.json'] = strToU8(
       JSON.stringify({
-        schemaVersion: version,
+        ...(version === null ? {} : { schemaVersion: version }),
         generatedAt: '2027-01-01T03:00:00.000Z',
         count: 1,
-        ...(version >= 2
+        ...(version !== null && version >= 2
           ? {
               assets: 1,
               soundtracks: 1,
@@ -60,7 +60,7 @@ function backupBytes(options: BackupOptions): ArrayBuffer {
   }
   zip['blue-office/layout.json'] = strToU8('{}');
   zip['blue-office/meta.json'] = strToU8('{}');
-  if (version >= 2) {
+  if (version !== null && version >= 2) {
     zip['_assets/chair-1/upload.zip'] = strToU8('zip');
     zip['_assets/chair-1/meta.json'] = strToU8('{}');
     zip['_soundtracks/tune-1.json'] = strToU8('{}');
@@ -228,6 +228,26 @@ describe('BackupPage', () => {
     await pickFile(await backupZip());
     await confirmAndImport();
     expect(await screen.findByText(message)).toBeInTheDocument();
+  });
+
+  it('does not blame the API version for a 400 that is about something else', async () => {
+    stubFetch({
+      onImport: () => Response.json({ error: 'bad_request', message: 'manifest.json in this zip does not say which backup version it is.' }, { status: 400 }),
+    });
+    renderPage();
+    await pickFile(await backupZip());
+    await confirmAndImport();
+    expect(await screen.findByText(/The API refused this zip: manifest.json in this zip does not say/)).toBeInTheDocument();
+    expect(screen.queryByText(/newer version of the API/)).not.toBeInTheDocument();
+  });
+
+  it('refuses a manifest that names no backup version before sending it', async () => {
+    const fetchMock = stubFetch();
+    renderPage();
+    await pickFile(await backupZip({ version: null }));
+    expect(await screen.findByText(/does not say which backup version it is/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Import into/ })).not.toBeInTheDocument();
+    expect(importCalls(fetchMock)).toHaveLength(0);
   });
 
   it('refuses GitHub’s download, which has backup.zip inside another zip', async () => {

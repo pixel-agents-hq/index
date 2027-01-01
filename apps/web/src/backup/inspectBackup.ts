@@ -104,6 +104,15 @@ export async function inspectBackup(file: Blob): Promise<InspectResult> {
     } catch {
       return { ok: false, problem: 'manifest.json in this zip is not valid JSON. The zip is damaged.' };
     }
+    // The API's own rule (import.ts's assertSupportedVersion): a manifest has
+    // to say which version it is, so refuse here rather than after sending.
+    const version = manifest?.schemaVersion;
+    if (typeof version !== 'number' || !Number.isInteger(version) || version < 1) {
+      return {
+        ok: false,
+        problem: 'manifest.json in this zip does not say which backup version it is. The zip is damaged or hand-made.',
+      };
+    }
   }
 
   const count = (value: unknown) => (Array.isArray(value) ? value.length : 0);

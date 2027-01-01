@@ -61,7 +61,9 @@ function explainBackupError(error: unknown, during: 'import' | 'download'): stri
     case 429:
       return `Too many requests. Wait a minute and try again.${nothing}`;
     case 400:
-      if (/version/i.test(error.message)) {
+      // import.ts's other version refusal (a manifest that names no version)
+      // is a bad zip, which updating the API would not fix.
+      if (/only knows versions up to/i.test(error.message)) {
         return `This backup comes from a newer version of the API than this one. Update the API first. (${error.message})`;
       }
       return `The API refused this zip: ${error.message}`;
