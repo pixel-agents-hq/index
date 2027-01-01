@@ -198,6 +198,8 @@ export function BackupPage() {
    * the next render, so two clicks in the same frame would both see `false`.
    */
   const importingRef = useRef(false);
+  /** The same guard for the download, which the API also only runs once at a time. */
+  const downloadingRef = useRef(false);
   /** The latest pick, so a slow read of an earlier file cannot replace its summary. */
   const pickRef = useRef<File | null>(null);
 
@@ -238,7 +240,8 @@ export function BackupPage() {
   }
 
   async function runDownload() {
-    if (!accessToken || downloading) return;
+    if (!accessToken || downloadingRef.current || importingRef.current) return;
+    downloadingRef.current = true;
     setDownloading(true);
     setDownloadError(null);
     try {
@@ -256,6 +259,7 @@ export function BackupPage() {
     } catch (error) {
       setDownloadError(explainBackupError(error, 'download'));
     } finally {
+      downloadingRef.current = false;
       setDownloading(false);
     }
   }

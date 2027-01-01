@@ -73,7 +73,7 @@ type ImportHandler = (init: RequestInit | undefined, url: string) => Promise<Res
 function stubFetch({ role = 'admin', onImport, onDownload }: {
   role?: 'user' | 'admin';
   onImport?: ImportHandler;
-  onDownload?: () => Response;
+  onDownload?: () => Response | Promise<Response>;
 } = {}) {
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = requestUrl(input);
@@ -316,6 +316,19 @@ describe('BackupPage', () => {
     const call = fetchMock.mock.calls.find(([input]) => requestUrl(input).endsWith('/api/v1/admin/backup'));
     expect((call?.[1]?.headers as Record<string, string>).authorization).toBe('Bearer access-token');
     expect(createObjectURL).toHaveBeenCalled();
+  });
+
+  it('asks for one backup at a time, even for two clicks in the same frame', async () => {
+    let finish: (response: Response) => void = () => undefined;
+    const fetchMock = stubFetch({ onDownload: () => new Promise<Response>((resolve) => { finish = resolve; }) });
+    renderPage();
+    const button = await screen.findByRole('button', { name: 'Download current backup' });
+    fireEvent.click(button);
+    fireEvent.click(button);
+    expect(await screen.findByRole('button', { name: 'Preparing backup…' })).toBeDisabled();
+    expect(fetchMock.mock.calls.filter(([input]) => requestUrl(input).endsWith('/api/v1/admin/backup'))).toHaveLength(1);
+    finish(Response.json({ error: 'conflict', message: 'busy' }, { status: 409 }));
+    expect(await screen.findByText(/Another backup is being made/)).toBeInTheDocument();
   });
 
   it('explains a download refused while another backup is being made', async () => {
