@@ -10,6 +10,8 @@
  * frustrating restart per missing value.
  */
 
+import { isIP } from 'node:net';
+
 export interface RateLimitBucket {
   max: number;
   windowMs: number;
@@ -28,13 +30,23 @@ export interface ApiConfig {
   /** Refuse an oversized body at the socket, before it is parsed. */
   bodyLimitBytes: number;
   /**
-   * Trust `X-Forwarded-For` from the reverse proxy. Required for rate limiting
-   * to key on the real client, not the proxy — every deployment in the
-   * architecture sits behind one (Traefik, Cloudflare Tunnel), so this defaults
-   * to true. A self-hoster exposing the API directly, with no proxy in front,
-   * must set it to false or every client shares one rate-limit bucket.
+   * Whose `X-Forwarded-For` to believe. Rate limiting keys on the client
+   * address this yields, so it decides both whether clients behind a proxy
+   * share one bucket and whether a client can pick its own.
+   *
+   * - A list of addresses and CIDR ranges: the proxies in front of the API. The
+   *   client is the last address in the header that is not one of them, which a
+   *   client cannot forge. The right choice behind a proxy.
+   * - `true` (the default): believe the whole header, so the client is its
+   *   *first* address. Only safe if the outermost proxy replaces the header.
+   *   One that appends lets every request name a new client and never be
+   *   limited.
+   * - `false`: ignore the header, for an API with no proxy in front.
+   *
+   * No hop counts, though Fastify supports them: a count is silently wrong as
+   * soon as a second path to the API has fewer proxies on it.
    */
-  trustProxy: boolean;
+  trustProxy: boolean | string[];
 
   databaseUrl: string;
   /** The renderer service (#4), proxied by GET /layouts/:slug/{preview,thumbnail}.png (#6). */
@@ -193,13 +205,26 @@ function intFromEnv(name: string, fallback: number, problems: string[]): number 
   return Math.floor(value);
 }
 
-function boolFromEnv(name: string, fallback: boolean, problems: string[]): boolean {
-  const raw = process.env[name];
-  if (raw === undefined || raw === '') return fallback;
-  if (raw === 'true') return true;
+/** An IP address, or a CIDR range with a prefix length of at least 1. */
+function isAddressOrRange(entry: string): boolean {
+  const [address = '', prefix, ...rest] = entry.split('/');
+  const version = isIP(address);
+  // isIP accepts an IPv6 zone (fe80::1%eth0); a range cannot have one.
+  if (version === 0 || address.includes('%') || rest.length > 0) return false;
+  return prefix === undefined || (/^[1-9]\d{0,2}$/.test(prefix) && Number(prefix) <= (version === 4 ? 32 : 128));
+}
+
+function trustProxyFromEnv(name: string, problems: string[]): boolean | string[] {
+  const raw = optionalEnv(name);
+  if (raw === undefined || raw === 'true') return true;
   if (raw === 'false') return false;
-  problems.push(`${name} must be "true" or "false", got ${JSON.stringify(raw)}`);
-  return fallback;
+  const entries = raw.split(',').map((entry) => entry.trim());
+  if (entries.every(isAddressOrRange)) return entries;
+  problems.push(
+    `${name} must be "true", "false" or a comma-separated list of IP addresses and CIDR ranges, ` +
+      `got ${JSON.stringify(raw)}`,
+  );
+  return false;
 }
 
 function requireEnv(name: string, problems: string[]): string {
@@ -544,7 +569,7 @@ export function loadConfig(): ApiConfig {
     port: intFromEnv('API_PORT', 3000, problems),
     logLevel: process.env.LOG_LEVEL ?? 'info',
     bodyLimitBytes: intFromEnv('API_BODY_LIMIT_BYTES', 5_000_000, problems),
-    trustProxy: boolFromEnv('API_TRUST_PROXY', true, problems),
+    trustProxy: trustProxyFromEnv('API_TRUST_PROXY', problems),
 
     databaseUrl: requireUrl('DATABASE_URL', problems, ['postgres', 'postgresql']),
     rendererUrl: requireUrl('RENDERER_URL', problems, ['http', 'https']),

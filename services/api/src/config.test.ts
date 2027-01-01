@@ -472,9 +472,29 @@ describe('loadConfig — overrides', () => {
     expect(config.exportRateLimit).toEqual({ max: 3, windowMs: 2000 });
   });
 
-  it('rejects a non-boolean for API_TRUST_PROXY', () => {
-    setRequired({ API_TRUST_PROXY: 'yes' });
-    expect(() => loadConfig()).toThrow(/API_TRUST_PROXY must be "true" or "false"/);
+  it('accepts addresses and CIDR ranges for API_TRUST_PROXY', () => {
+    setRequired({ API_TRUST_PROXY: '10.42.0.0/16, 192.0.2.1,2001:db8::/32' });
+    expect(loadConfig().trustProxy).toEqual(['10.42.0.0/16', '192.0.2.1', '2001:db8::/32']);
+  });
+
+  it.each([
+    'yes',
+    // Not a hop count.
+    '1',
+    'loopback',
+    'proxy.example.com',
+    '10.42.0.0/33',
+    '2001:db8::/129',
+    // Everyone is not a proxy; Fastify refuses it too, with a worse message.
+    '0.0.0.0/0',
+    '10.42.0.0/',
+    '10.42.0.0/16/16',
+    '10.42.0.0/16,',
+    '10.42.0.0/16,nonsense',
+    'true,10.42.0.0/16',
+  ])('rejects %j for API_TRUST_PROXY', (value) => {
+    setRequired({ API_TRUST_PROXY: value });
+    expect(() => loadConfig()).toThrow(/API_TRUST_PROXY must be "true", "false" or a comma-separated list/);
   });
 
   it('rejects a negative number', () => {

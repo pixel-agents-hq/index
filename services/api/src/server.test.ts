@@ -236,6 +236,51 @@ describe('error envelope', () => {
 });
 
 describe('rate limiting', () => {
+  // A client can send any X-Forwarded-For it likes; proxies append to it. The
+  // last address not belonging to a proxy is the one the proxy itself saw.
+  it.each(['10.42.0.9', '::ffff:10.42.0.9'])(
+    'limits a client that forges X-Forwarded-For, behind a trusted proxy at %s',
+    async (remoteAddress) => {
+      const app = await build(
+        testConfig({ trustProxy: ['10.42.0.0/16'], rateLimit: { max: 2, windowMs: 60_000 } }),
+      );
+      const request = async (forwardedFor: string) => {
+        const response = await app.inject({
+          method: 'GET',
+          url: '/health',
+          remoteAddress,
+          headers: { 'x-forwarded-for': forwardedFor },
+        });
+        return response.statusCode;
+      };
+
+      expect(await request('192.0.2.1, 203.0.113.7')).toBe(200);
+      expect(await request('192.0.2.2, 203.0.113.7')).toBe(200);
+      expect(await request('192.0.2.3, 203.0.113.7')).toBe(429);
+      // Through a second trusted proxy, still the same client.
+      expect(await request('192.0.2.4, 203.0.113.7, 10.42.0.5')).toBe(429);
+      // Forging a proxy's own address does not help either.
+      expect(await request('10.42.0.5, 203.0.113.7')).toBe(429);
+      // And another client behind the same proxy has its own bucket.
+      expect(await request('203.0.113.8')).toBe(200);
+    },
+  );
+
+  it('ignores X-Forwarded-For from an address that is not a trusted proxy', async () => {
+    const app = await build(
+      testConfig({ trustProxy: ['10.42.0.0/16'], rateLimit: { max: 1, windowMs: 60_000 } }),
+    );
+    const request = (forwardedFor: string) =>
+      app.inject({
+        method: 'GET',
+        url: '/health',
+        remoteAddress: '198.51.100.1',
+        headers: { 'x-forwarded-for': forwardedFor },
+      });
+    expect((await request('192.0.2.1')).statusCode).toBe(200);
+    expect((await request('192.0.2.2')).statusCode).toBe(429);
+  });
+
   it('returns 429 with a documented shape once the bucket is exhausted', async () => {
     const app = await build(testConfig({ rateLimit: { max: 1, windowMs: 60_000 } }));
 
