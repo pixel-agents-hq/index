@@ -87,6 +87,10 @@ manifest. Character and pet share the same minimal `{id, name}` manifest shape, 
 between those two the decisive signal is the PNG itself — its dimensions and frame
 layout — not the manifest.
 
+Whatever the kind, the asset's `name` can be at most 100 characters long
+(`MAX_ASSET_NAME_LENGTH` in `services/api/src/assets/submit.ts`). The published
+schemas do not say so, so this is checked after decoding.
+
 ## Furniture (detected as `assetKind: "furniture"`)
 
 - A `manifest.json` located **anywhere** in the zip (root or nested — e.g.
@@ -112,6 +116,8 @@ layout — not the manifest.
 - PNG dimensions are **per-manifest**, not fixed: each `asset` node declares its own
   `width`/`height`, and the uploaded PNG must match those exactly (`decodePng` in
   `zip.ts` rejects a mismatch rather than silently misreading the buffer).
+- Every variant needs its own `id`. Two `asset` nodes with the same id are rejected,
+  because they would share one sprite.
 
 ## Character (detected as `assetKind: "character"`)
 

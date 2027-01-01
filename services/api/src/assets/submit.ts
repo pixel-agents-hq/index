@@ -43,7 +43,7 @@ import { decodeCharacterProfile, type DecodedProfileAsset, looksLikeProfile } fr
 import { existingCustomAssetIds } from './query.js';
 import { submitCustomAssetQuerySchema } from './schemas.js';
 import { toDetail } from './serialize.js';
-import type { IdCollisionChecker } from './zip.js';
+import { type IdCollisionChecker, issue } from './zip.js';
 
 type DecodedAsset = DecodedFurnitureAsset | DecodedCharacterAsset | DecodedPetAsset | DecodedProfileAsset;
 
@@ -83,6 +83,31 @@ async function decodeAsset(zipBuffer: Buffer, isIdTaken: IdCollisionChecker): Pr
   );
 }
 
+/** Far longer than any real name; a name without a limit can outgrow what a backup restores. */
+export const MAX_ASSET_NAME_LENGTH = 100;
+
+/**
+ * What no decoder checks, because each one is fine on its own: checked once
+ * the kind is known, so the error names the real problem rather than the
+ * last kind tried.
+ */
+function assertPublishable(decoded: DecodedAsset): DecodedAsset {
+  if (decoded.name.length > MAX_ASSET_NAME_LENGTH) {
+    throw issue(
+      '/name',
+      `The name must be at most ${MAX_ASSET_NAME_LENGTH} characters long (it is ${decoded.name.length}).`,
+    );
+  }
+  // Two variants with one id share one sprite, so whichever was decoded last
+  // wins, and a backup of the asset cannot be imported.
+  const seen = new Set<string>();
+  for (const { id } of decoded.manifest as { id: string }[]) {
+    if (seen.has(id)) throw issue('/', `More than one variant has the id "${id}". Each variant needs its own id.`);
+    seen.add(id);
+  }
+  return decoded;
+}
+
 /**
  * Validates and decodes one upload, whichever kind it is. Shared with the
  * backup import (`backup/importAssets.ts`), so a restored asset passes exactly
@@ -101,11 +126,12 @@ export async function decodeUpload(
       `Upload must be at most ${config.maxAssetZipBytes} bytes (got ${upload.byteLength}).`,
     );
   }
-  return looksLikeProfile(upload)
-    ? decodeCharacterProfile(upload, fileName, isIdTaken, (text, name) =>
+  const decoded = looksLikeProfile(upload)
+    ? await decodeCharacterProfile(upload, fileName, isIdTaken, (text, name) =>
         requestCharacterComposition(config.rendererUrl, text, name),
       )
-    : decodeAsset(upload, isIdTaken);
+    : await decodeAsset(upload, isIdTaken);
+  return assertPublishable(decoded);
 }
 
 export interface AssetSubmitRoutesDeps {

@@ -670,6 +670,44 @@ describe('importing entries that are not valid', () => {
   });
 });
 
+describe('a damaged backup (#153)', () => {
+  /** Where an entry's data starts in a zip: after its local header, which is where its name first appears. */
+  function dataOffset(zip: Buffer, path: string): number {
+    const name = zip.indexOf(path);
+    const header = name - 30;
+    expect(zip.readUInt32LE(header)).toBe(0x04034b50);
+    return name + path.length + zip.readUInt16LE(header + 28);
+  }
+
+  it('reports an entry whose bytes changed, though they still read as valid content, and imports the rest', async () => {
+    await publishEverything(source);
+    const original = await backup(source);
+    const slug = Object.keys((await JSZip.loadAsync(original)).files).find((path) => path.endsWith('/layout.json'))?.split('/')[0] ?? '';
+    // Stored, not deflated, so one changed byte is one changed letter of the title.
+    const stored = await (await JSZip.loadAsync(original)).generateAsync({ type: 'nodebuffer', compression: 'STORE' });
+    const title = stored.indexOf('My Office', dataOffset(stored, `${slug}/meta.json`));
+    expect(title).toBeGreaterThan(0);
+    stored[title + 3] = 'W'.charCodeAt(0);
+
+    const report = await restore(target, stored);
+    expect(report.failed).toEqual([{ slug, reason: `${slug}/meta.json is damaged: its CRC does not match its content` }]);
+    expect(report.assets).toMatchObject({ failed: [] });
+    expect((await published(target)).layouts).toEqual([]);
+  });
+
+  it('reports an entry whose compressed data is damaged', async () => {
+    await publishEverything(source);
+    const zip = await backup(source);
+    const path = '_assets/MY_HERO/upload.zip';
+    const data = dataOffset(zip, path);
+    for (let i = data + 20; i < data + 60; i += 1) zip[i] = (zip[i] ?? 0) ^ 0xff;
+
+    const report = await restore(target, zip);
+    expect(report).toMatchObject({ created: 1, failed: [] });
+    expect(report.assets.failed).toEqual([{ id: 'MY_HERO', reason: expect.stringMatching(/^_assets\/MY_HERO\/upload\.zip is damaged/) as string }]);
+  });
+});
+
 describe('the version of a backup', () => {
   it('still imports version 1, which has layouts only', async () => {
     await publishEverything(source);

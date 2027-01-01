@@ -64,7 +64,13 @@ function fileNameFor(leaf: FlattenedAsset): string {
   return `${leaf.id}.png`;
 }
 
-function leafToAssetNode(leaf: FlattenedAsset): ManifestAsset {
+/**
+ * `group` is what the enclosing node sets. A leaf without its own value there
+ * states an empty one, or it would inherit the group's when flattened again:
+ * a variant with an empty `orientation` in a group that has one is stored
+ * with none at all.
+ */
+function leafToAssetNode(leaf: FlattenedAsset, group: { orientation?: string; state?: string } = {}): ManifestAsset {
   return {
     type: 'asset',
     id: leaf.id,
@@ -73,8 +79,8 @@ function leafToAssetNode(leaf: FlattenedAsset): ManifestAsset {
     height: leaf.height,
     footprintW: leaf.footprintW,
     footprintH: leaf.footprintH,
-    ...(leaf.orientation ? { orientation: leaf.orientation } : {}),
-    ...(leaf.state ? { state: leaf.state } : {}),
+    ...(leaf.orientation || group.orientation ? { orientation: leaf.orientation ?? '' } : {}),
+    ...(leaf.state || group.state ? { state: leaf.state ?? '' } : {}),
     ...(leaf.mirrorSide ? { mirrorSide: true } : {}),
     ...(leaf.frame !== undefined ? { frame: leaf.frame } : {}),
   };
@@ -96,7 +102,7 @@ function runsBy(leaves: FlattenedAsset[], key: (leaf: FlattenedAsset) => string)
  * `flattenManifest` recomputes that string as `<groupId>_<orientation>_<state>`
  * from the node's own two fields, so they are read back out of it: the
  * members' can differ. Neither reaches a member, which always states its own
- * when its group had one.
+ * when its group has one, even an empty one.
  */
 function animationRunToNode(animationGroup: string, leaves: FlattenedAsset[]): ManifestGroup {
   const suffix = animationGroup.slice((leaves[0]?.groupId.length ?? 0) + 1);
@@ -110,13 +116,13 @@ function animationRunToNode(animationGroup: string, leaves: FlattenedAsset[]): M
     groupType: 'animation',
     ...(orientation ? { orientation } : {}),
     ...(state ? { state } : {}),
-    members: leaves.map(leafToAssetNode),
+    members: leaves.map((leaf) => leafToAssetNode(leaf, { orientation, state })),
   };
 }
 
 function rotationRunMembers(leaves: FlattenedAsset[]): ManifestNode[] {
   return runsBy(leaves, (leaf) => leaf.animationGroup ?? '').flatMap<ManifestNode>(([animationGroup, run]) =>
-    animationGroup ? [animationRunToNode(animationGroup, run)] : run.map(leafToAssetNode),
+    animationGroup ? [animationRunToNode(animationGroup, run)] : run.map((leaf) => leafToAssetNode(leaf)),
   );
 }
 
