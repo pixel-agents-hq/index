@@ -70,7 +70,8 @@ async function decodeAsset(zipBuffer: Buffer, isIdTaken: IdCollisionChecker): Pr
     try {
       return await attempt();
     } catch (error) {
-      if (!(error instanceof ApiError)) throw error;
+      // A 5xx is no verdict on the zip, so the next kind would not fare better.
+      if (!(error instanceof ApiError) || error.statusCode >= 500) throw error;
       lastError = error;
     }
   }
@@ -80,6 +81,31 @@ async function decodeAsset(zipBuffer: Buffer, isIdTaken: IdCollisionChecker): Pr
     'Could not recognize this zip as a furniture, character, or pet asset — see ' +
       'docs/custom-asset-zip-contract.md for the shape each kind expects.',
   );
+}
+
+/**
+ * Validates and decodes one upload, whichever kind it is. Shared with the
+ * backup import (`backup/importAssets.ts`), so a restored asset passes exactly
+ * what an uploaded one does.
+ */
+export async function decodeUpload(
+  config: ApiConfig,
+  upload: Buffer,
+  fileName: string,
+  isIdTaken: IdCollisionChecker,
+): Promise<DecodedAsset> {
+  if (upload.byteLength > config.maxAssetZipBytes) {
+    throw new ApiError(
+      413,
+      'payload_too_large',
+      `Upload must be at most ${config.maxAssetZipBytes} bytes (got ${upload.byteLength}).`,
+    );
+  }
+  return looksLikeProfile(upload)
+    ? decodeCharacterProfile(upload, fileName, isIdTaken, (text, name) =>
+        requestCharacterComposition(config.rendererUrl, text, name),
+      )
+    : decodeAsset(upload, isIdTaken);
 }
 
 export interface AssetSubmitRoutesDeps {
@@ -139,23 +165,11 @@ export function registerAssetSubmitRoutes(app: FastifyInstance, { config, db }: 
         const { user, actorLabel } = await resolveUploader(db, config, request, request.query.discordUserId);
 
         const zipBuffer = request.body;
-        if (zipBuffer.byteLength > config.maxAssetZipBytes) {
-          throw new ApiError(
-            413,
-            'payload_too_large',
-            `Upload must be at most ${config.maxAssetZipBytes} bytes (got ${zipBuffer.byteLength}).`,
-          );
-        }
-
         const builtIn = knownFurnitureIds(config.upstreamDir);
         const existing = await existingCustomAssetIds(db);
         const isIdTaken = (id: string) => builtIn.has(id) || existing.has(id);
 
-        const decoded = looksLikeProfile(zipBuffer)
-          ? await decodeCharacterProfile(zipBuffer, request.query.fileName ?? 'character.json', isIdTaken, (text, name) =>
-              requestCharacterComposition(config.rendererUrl, text, name),
-            )
-          : await decodeAsset(zipBuffer, isIdTaken);
+        const decoded = await decodeUpload(config, zipBuffer, request.query.fileName ?? 'character.json', isIdTaken);
 
         let created: schema.CustomAsset;
         try {

@@ -29,6 +29,9 @@ export function testConfig(overrides: Partial<ApiConfig> = {}): ApiConfig {
     writeRateLimit: { max: 2, windowMs: 60_000 },
     exportRateLimit: { max: 100, windowMs: 60_000 },
     maxImportBytes: 50_000_000,
+    maxBackupBytes: 45_000_000,
+    maxBackupAssetPixels: 2_000_000,
+    backupAssetTimeMs: 60_000,
     ...overrides,
   };
 }

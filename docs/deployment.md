@@ -209,11 +209,29 @@ Leave it unset and the job still runs, but only over the committed `seed/` layou
 reports that it did so rather than passing silently on a corpus of four.
 
 **A third reader: `backup.yml` (#63).** The daily backup job downloads
-`GET /api/v1/admin/backup` — every public and hidden layout, zipped, mirroring `seed/`'s
-own `<slug>/{layout.json,meta.json}` shape — and uploads it as a 90-day workflow artifact.
+`GET /api/v1/admin/backup` and uploads it as a 90-day workflow artifact. The zip has every
+public and hidden layout, mirroring `seed/`'s own `<slug>/{layout.json,meta.json}` shape,
+every custom asset (`_assets/<assetId>/`) and every soundtrack (`_soundtracks/<id>.json`).
+The run's summary says how many of each it saved, and warns if the API is too old to include
+assets and soundtracks. Any signed-in GitHub user can download the artifacts of a public
+repository, so apart from hidden layouts the zip holds nothing that the site does not show. It
+credits authors with the name and Discord ID on the site, and has an asset's files as the site
+offers them for download, not the original upload.
 Unlike `vendor-update.yml` there is no `seed/`-only fallback: a backup of four demo
 layouts is not a backup of production, so the job refuses outright with no
 `PRODUCTION_API_BASE_URL` set rather than quietly running against nothing.
+
+*When `backup.yml` reports missing assets*, it has still uploaded the backup, with every layout and
+soundtrack and all other assets. It fails so that you notice, and lists the asset IDs with the reason:
+
+- **Left out by a limit.** The API builds the zip in memory, so it adds assets smallest first until
+  `MAX_BACKUP_BYTES` is reached, and skips any with more pixels than `MAX_BACKUP_ASSET_PIXELS` over
+  all its variants or that come up after `BACKUP_ASSET_TIME_MS`. Raise the limit named in the
+  reason, and the container's memory with it. If the asset is abuse, delete it.
+- **Damaged.** Its row in the database has no variants or lacks a sprite. The API log has the error.
+  Repair it, or delete the asset.
+
+Only one backup is made at a time: a request during another one gets a `409`.
 
 **A fourth reader: `ci.yml`.** After a push to `main` it waits until this API runs the
 pushed commit, see [Published versions](#published-versions). Unset fails that check.
@@ -315,24 +333,41 @@ minutes by default, and the page renews it. Do not copy tokens out of the browse
 spend the stored refresh token either: it rotates on use, so that would log you out.
 
 The console prints the status and a report, such as
-`200 {"schemaVersion":1,"created":3,"updated":1,"failed":[]}`:
+`200 {"schemaVersion":2,"created":3,"updated":1,"failed":[],"assets":{"created":2,"updated":0,"failed":[]},"soundtracks":{"created":1,"updated":0,"failed":[]}}`:
 
 - `created` and `updated` count the layouts that were new and the ones that were overwritten.
 - `failed` lists each rejected layout with the reason. The others are still imported, so a
   `200` alone does not mean that everything was restored.
+- `assets` and `soundtracks` say the same about custom assets and soundtracks. If they are
+  missing, the API is too old and imported only the layouts.
 - All zero and nothing failed means the wrong zip. The one GitHub's website downloads has
   `backup.zip` inside it: unpack that first.
+- `400` with a message about the version means the backup comes from a newer API than this
+  one. Nothing was imported: update the API first.
+- `413` means the zip is larger than `MAX_IMPORT_BYTES`.
 - `401` means the token expired: reload the page and paste again. `403` means the account is
   not an admin, or not a member of the configured Discord server.
 
 What the import does:
 
-- **It matches by slug and overwrites** content, title, description, author, tags and
-  visibility. Anything edited since the backup is lost, and a layout deleted
+- **It matches layouts by slug and overwrites** content, title, description, author, tags,
+  visibility and creation date. Anything edited since the backup is lost, and a layout deleted
   or hidden since comes back. Layouts that are not in the zip stay as they are. Repeating an import is safe.
-- **It does not restore `createdAt`.** New layouts get the time of the import.
-- **It covers only layouts.** Custom assets, soundtracks, users, reports and the audit log are
-  not in the backup. Those need a dump of the database (`pg_dump`).
+- **It matches custom assets by asset ID, and soundtracks by author and song code or by ID.**
+  These are overwritten and brought back in the same way, and keep their IDs, so links still
+  work. An ID that by now belongs to someone else, or to a built-in asset, is left alone and
+  listed under `failed`.
+- **Characters published as a profile need the renderer**, which draws them again with the
+  pinned Pixel Agents. If it is down they are listed under `failed`: start it and repeat the import.
+- **An asset's original upload is not restored.** The asset looks and works the same, but the
+  database then holds the rebuilt files. If the asset is still there and has not changed, its
+  original upload stays. Rebuilt files can be larger than the original: if one is
+  rejected for its size, raise `MAX_ASSET_ZIP_BYTES` and repeat the import.
+- **Backups made before custom assets and soundtracks were included still work.** They restore
+  the layouts.
+- **It does not cover the rest.** Anything deleted before the backup, user accounts beyond the
+  credited authors, reports, API keys and the audit log are not in it. Those need a dump of the
+  database (`pg_dump`). Built-in assets are not in it either: the API recreates them when it starts.
 
 The static renderer gate is not the only candidate-pin check. The workflow also builds
 the web SPA at its real Pages subpath and drives the layout detail page in Chromium with
@@ -445,12 +480,18 @@ than one restart per missing value.
 
 Tuning knobs with working defaults you can usually ignore: `API_HOST`, `API_PORT`,
 `LOG_LEVEL`, `API_BODY_LIMIT_BYTES`, `MAX_LAYOUT_BYTES`, `MAX_IMPORT_BYTES`,
+`MAX_BACKUP_BYTES`, `MAX_BACKUP_ASSET_PIXELS`, `BACKUP_ASSET_TIME_MS`,
 `MAX_SUBMISSIONS_PER_USER_PER_DAY`, `RATE_LIMIT_*`, `ACCESS_TOKEN_TTL_MS`,
 `REFRESH_TOKEN_TTL_MS`, `LOGIN_CODE_TTL_MS`, `PIXEL_AGENTS_DIR`.
 `services/api/src/config.ts` is the authoritative list. `MAX_IMPORT_BYTES` (default 50MB)
 is the one exception to `API_BODY_LIMIT_BYTES` above (#63) — `POST
 /api/v1/admin/backup/import`'s own, larger body-size cap, since it accepts a zip of
-potentially hundreds of layouts rather than one.
+everything users published. An asset usually takes a few kilobytes, and `backup.yml` warns when
+a backup outgrows the default. `MAX_BACKUP_BYTES` (default 45MB), `MAX_BACKUP_ASSET_PIXELS`
+(default 2 million) and `BACKUP_ASSET_TIME_MS` (default 1 minute) bound what `GET
+/api/v1/admin/backup` puts into one. The first two fit a container limited to 512 MiB, so raise
+that limit along with them. The third keeps the response ahead of a proxy's timeout, which is 100
+seconds at Cloudflare. The Helm chart has no values for these yet.
 
 ### The `web` container
 

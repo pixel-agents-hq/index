@@ -142,7 +142,7 @@ describe('GET /api/v1/admin/backup', () => {
 
     const zip = await JSZip.loadAsync(response.rawPayload);
     const manifest = JSON.parse(await fileText(zip, 'manifest.json')) as BackupManifest;
-    expect(manifest.schemaVersion).toBe(1);
+    expect(manifest.schemaVersion).toBe(2);
     expect(typeof manifest.generatedAt).toBe('string');
 
     expect(await fileText(zip, 'backup-public/layout.json')).toBe(raw);

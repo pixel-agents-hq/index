@@ -29,6 +29,9 @@
  * worse failure mode for a disaster-recovery tool than reporting the one bad
  * entry and importing everything else.
  *
+ * **More than layouts (#151).** Custom assets and soundtracks are imported by
+ * importAssets.ts, under the same rules, after the layouts.
+ *
  * Every entry is validated exactly like a real submission: `validateLayout`
  * for `layout.json`, `validateMeta` for `meta.json`, `validateSlug` for the
  * directory name — the same shared validator `submit.ts` and `manage.ts` use,
@@ -58,6 +61,14 @@ import { getLayoutBySlugAnyVisibility, replaceTags, resolveAuthorFromMeta } from
 import type { UpstreamValidator } from '../layouts/upstreamValidator.js';
 import { recordModerationAction } from '../moderation/audit.js';
 import { writeRateLimitConfig } from '../rateLimit.js';
+import {
+  importAsset,
+  type ImportContext,
+  importSoundtrack,
+  MAX_MANIFEST_BYTES,
+  readEntry,
+  restoredCreatedAt,
+} from './importAssets.js';
 import { BACKUP_SCHEMA_VERSION } from './manifest.js';
 
 export interface BackupImportRoutesDeps {
@@ -85,11 +96,21 @@ export interface ImportFailure {
   reason: string;
 }
 
+/** One of the kinds added in #151. `id` is the asset id or the soundtrack's id. */
+export interface ImportKindReport {
+  created: number;
+  updated: number;
+  failed: { id: string; reason: string }[];
+}
+
+/** `created`, `updated` and `failed` at the top level are about layouts only, as they were before #151. */
 export interface ImportReportBody {
   schemaVersion: number;
   created: number;
   updated: number;
   failed: ImportFailure[];
+  assets: ImportKindReport;
+  soundtracks: ImportKindReport;
 }
 
 function describeIssues(issues: ValidationIssue[]): string {
@@ -97,6 +118,31 @@ function describeIssues(issues: ValidationIssue[]): string {
 }
 
 type EntryOutcome = { ok: true; outcome: 'created' | 'updated' } | { ok: false; reason: string };
+
+/**
+ * Refuses a backup from a newer API: what it added would be skipped without a
+ * word, and the report would read like a full restore. A zip with no manifest
+ * is a hand-made one in `seed/`'s shape, which has always been accepted.
+ */
+async function assertSupportedVersion(zip: JSZip): Promise<void> {
+  if (!zip.file('manifest.json')) return;
+  let version: unknown;
+  try {
+    const text = (await readEntry(zip, 'manifest.json', MAX_MANIFEST_BYTES)).toString('utf8');
+    version = (JSON.parse(text) as { schemaVersion?: unknown } | null)?.schemaVersion;
+  } catch {
+    // Reported below, like a manifest without a version.
+  }
+  if (typeof version !== 'number' || !Number.isInteger(version) || version < 1) {
+    throw ApiError.badRequest('manifest.json in this zip does not say which backup version it is.');
+  }
+  if (version > BACKUP_SCHEMA_VERSION) {
+    throw ApiError.badRequest(
+      `This backup has version ${version}, but this API only knows versions up to ${BACKUP_SCHEMA_VERSION}. ` +
+        'Nothing was imported. Update the API first.',
+    );
+  }
+}
 
 async function importOneEntry(
   db: AnyDatabase,
@@ -135,7 +181,12 @@ async function importOneEntry(
 
   const layoutValidation = validator.validateLayout(parsedLayout);
   if (!layoutValidation.valid) return { ok: false, reason: describeIssues(layoutValidation.issues) };
-  const metaValidation = validator.validateMeta(parsedMeta);
+  // A submission may leave the description empty; meta.schema.json, written
+  // for seed/, requires one. Such a layout has to survive its own backup.
+  const noDescription = (parsedMeta as { description?: unknown } | null)?.description === '';
+  const metaValidation = validator.validateMeta(
+    noDescription ? { ...(parsedMeta as object), description: '-' } : parsedMeta,
+  );
   if (!metaValidation.valid) return { ok: false, reason: describeIssues(metaValidation.issues) };
 
   const meta = parsedMeta as LayoutMeta;
@@ -147,6 +198,7 @@ async function importOneEntry(
     return { ok: false, reason: error instanceof ApiError ? error.message : 'invalid tags' };
   }
 
+  const createdAt = restoredCreatedAt(meta.createdAt);
   const stats = layoutStats(parsedLayout as Layout, { catalog: validator.catalog });
   const hash = sha256(raw);
   const visibility = meta.visibility ?? 'public';
@@ -188,6 +240,7 @@ async function importOneEntry(
         layoutRevision: stats.layoutRevision,
         pixelAgentsVersion: pin.version,
         visibility,
+        ...createdAt,
         ...(visibilityChanged
           ? { visibilityReason: null, visibilityChangedAt: new Date(), visibilityChangedBy: actor.id }
           : {}),
@@ -255,11 +308,14 @@ export function registerBackupImportRoutes(
         bodyLimit: config.maxImportBytes,
         schema: {
           querystring: importQuerySchema,
-          summary: 'Mass-import layouts from a backup zip (GET /api/v1/admin/backup\'s own shape).',
+          summary: 'Mass-import layouts, custom assets and soundtracks from a backup zip (GET /api/v1/admin/backup\'s own shape).',
           description:
             'Admin only. Upserts by slug: an existing slug is overwritten, a new one is created ' +
             'at the exact slug the zip names. Each entry is validated and written independently, ' +
-            'so one invalid entry is reported rather than failing the whole import.',
+            'so one invalid entry is reported rather than failing the whole import. Custom assets ' +
+            'and soundtracks follow the same rules, except that an id which belongs to someone ' +
+            'else here is reported instead of overwritten; they are counted under assets and ' +
+            'soundtracks. A zip from a newer API is refused.',
           tags: ['admin'],
         },
       },
@@ -287,41 +343,58 @@ export function registerBackupImportRoutes(
           throw ApiError.badRequest('Body is not a valid zip file.');
         }
 
+        await assertSupportedVersion(zip);
+
         const reason = request.query.reason ?? null;
 
         // Every `<slug>/layout.json` names a candidate entry; `meta.json`'s
         // presence (or absence, reported as a per-entry failure) is checked
         // inside importOneEntry rather than here, so a directory with one
         // file but not the other is a reported failure, not a silent skip.
-        const slugs = new Set<string>();
-        for (const path of Object.keys(zip.files)) {
-          const match = /^([^/]+)\/layout\.json$/.exec(path);
-          if (match?.[1]) slugs.add(match[1]);
-        }
+        const entriesMatching = (pattern: RegExp) =>
+          [...new Set(Object.keys(zip.files).flatMap((path) => pattern.exec(path)?.[1] ?? []))].sort();
 
-        const report: ImportReportBody = {
-          schemaVersion: BACKUP_SCHEMA_VERSION,
-          created: 0,
-          updated: 0,
-          failed: [],
+        const importAll = async (
+          ids: string[],
+          importEntry: (id: string) => Promise<EntryOutcome>,
+        ): Promise<ImportKindReport> => {
+          const result: ImportKindReport = { created: 0, updated: 0, failed: [] };
+          for (const id of ids) {
+            let outcome: EntryOutcome;
+            try {
+              outcome = await importEntry(id);
+            } catch (error) {
+              if (error instanceof ApiError) {
+                outcome = { ok: false, reason: error.issues?.length ? describeIssues(error.issues) : error.message };
+              } else {
+                request.log.error({ err: error, id }, 'backup import: unexpected failure for one entry');
+                outcome = { ok: false, reason: 'Unexpected server error processing this entry.' };
+              }
+            }
+            if (outcome.ok) result[outcome.outcome] += 1;
+            else result.failed.push({ id, reason: outcome.reason });
+          }
+          return result;
         };
 
-        for (const slug of [...slugs].sort()) {
-          let outcome: EntryOutcome;
-          try {
-            outcome = await importOneEntry(db, upstream, zip, slug, actor, reason);
-          } catch (error) {
-            request.log.error({ err: error, slug }, 'backup import: unexpected failure for one entry');
-            outcome = { ok: false, reason: 'Unexpected server error processing this entry.' };
-          }
-
-          if (outcome.ok) {
-            if (outcome.outcome === 'created') report.created += 1;
-            else report.updated += 1;
-          } else {
-            report.failed.push({ slug, reason: outcome.reason });
-          }
-        }
+        const context: ImportContext = { config, db, zip, actor, reason };
+        const layouts = await importAll(entriesMatching(/^([^/]+)\/layout\.json$/), (slug) =>
+          importOneEntry(db, upstream, zip, slug, actor, reason),
+        );
+        const report: ImportReportBody = {
+          schemaVersion: BACKUP_SCHEMA_VERSION,
+          created: layouts.created,
+          updated: layouts.updated,
+          failed: layouts.failed.map(({ id, reason: why }) => ({ slug: id, reason: why })),
+          assets: await importAll(entriesMatching(/^_assets\/([^/]+)\/[^/]+$/), async (id) => ({
+            ok: true,
+            outcome: await importAsset(context, id),
+          })),
+          soundtracks: await importAll(entriesMatching(/^_soundtracks\/([^/]+)\.json$/), async (id) => ({
+            ok: true,
+            outcome: await importSoundtrack(context, id),
+          })),
+        };
 
         return reply.send(report);
       },

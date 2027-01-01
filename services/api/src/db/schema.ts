@@ -148,7 +148,9 @@ export const auditAction = pgEnum('audit_action', [
    * `POST /api/v1/admin/backup/import`. Distinguishable from `layout.create` /
    * `layout.replace` because a bulk restore is a different kind of event to
    * audit than an individual owner's submission or edit, even when the
-   * resulting row looks the same.
+   * resulting row looks the same. Restored assets and soundtracks (#151) use
+   * it too, told apart by `targetType`: an enum value of their own would need
+   * a migration.
    */
   'layout.import',
   'report.create',
@@ -440,7 +442,10 @@ export const customAssets = pgTable(
      * shape that kind's decode module produces and the renderer expects back.
      */
     sprites: jsonb('sprites').notNull(),
-    /** The original upload, verbatim — provenance, and a re-decode source if the pipeline ever changes. */
+    /**
+     * The original upload, verbatim — provenance, and a re-decode source if the pipeline ever changes.
+     * Not published and not backed up: an asset restored from a backup has the rebuilt files here (#151).
+     */
     rawZip: bytea('raw_zip').notNull(),
 
     authorUserId: uuid('author_user_id')

@@ -40,6 +40,9 @@ const ENV_KEYS = [
   'MAX_LAYOUT_BYTES',
   'MAX_SUBMISSIONS_PER_USER_PER_DAY',
   'MAX_IMPORT_BYTES',
+  'MAX_BACKUP_BYTES',
+  'MAX_BACKUP_ASSET_PIXELS',
+  'BACKUP_ASSET_TIME_MS',
   'BACKUP_API_KEY',
   'PUBLIC_WEB_ORIGIN_PATTERNS',
 ] as const;
@@ -385,6 +388,19 @@ describe('loadConfig — backup import limit (#63)', () => {
     setRequired({ MAX_IMPORT_BYTES: '1000000' });
     const config = loadConfig();
     expect(config.maxImportBytes).toBe(1_000_000);
+  });
+});
+
+describe('loadConfig — backup limits (#151)', () => {
+  it('defaults to what a 512 MiB container can take, and reads overrides', () => {
+    setRequired();
+    expect(loadConfig()).toMatchObject({
+      maxBackupBytes: 45_000_000,
+      maxBackupAssetPixels: 2_000_000,
+      backupAssetTimeMs: 60_000,
+    });
+    setRequired({ MAX_BACKUP_BYTES: '1', MAX_BACKUP_ASSET_PIXELS: '2', BACKUP_ASSET_TIME_MS: '3' });
+    expect(loadConfig()).toMatchObject({ maxBackupBytes: 1, maxBackupAssetPixels: 2, backupAssetTimeMs: 3 });
   });
 });
 
