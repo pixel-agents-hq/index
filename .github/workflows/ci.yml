@@ -736,14 +736,21 @@ jobs:
         id: published
         run: |
           digest() { # image or chart:tag; prints nothing if it does not exist
-            if skopeo inspect --raw --retry-times 3 "docker://$REGISTRY/$1" > "$RUNNER_TEMP/manifest" 2> "$RUNNER_TEMP/error"; then
-              skopeo manifest-digest "$RUNNER_TEMP/manifest"
-            # GHCR can refuse access to a package that does not exist yet. If
-            # access is really missing, the push fails too.
-            elif ! grep -qiE 'manifest unknown|name unknown|denied|403 \(Forbidden\)' "$RUNNER_TEMP/error"; then
-              cat "$RUNNER_TEMP/error" >&2
-              return 1
-            fi
+            for attempt in 1 2; do
+              if skopeo inspect --raw --retry-times 3 "docker://$REGISTRY/$1" > "$RUNNER_TEMP/manifest" 2> "$RUNNER_TEMP/error"; then
+                skopeo manifest-digest "$RUNNER_TEMP/manifest"
+                return
+              fi
+              if grep -qiE 'manifest unknown|name unknown' "$RUNNER_TEMP/error"; then return 0; fi
+              if ! grep -qiE 'denied|403 \(Forbidden\)' "$RUNNER_TEMP/error"; then break; fi
+              # GHCR can refuse access to a package that does not exist yet, but
+              # a refusal may also be a hiccup, so it has to happen twice. If
+              # access is really missing, the push fails too.
+              if [ "$attempt" = 2 ]; then return 0; fi
+              sleep 15
+            done
+            cat "$RUNNER_TEMP/error" >&2
+            return 1
           }
           chart=$(digest "charts/pixel-index:$VERSION")
           echo "chart=$chart" | tee -a "$GITHUB_OUTPUT"
@@ -754,6 +761,9 @@ jobs:
             [ -n "$found" ] || missing=true
           done
           echo "missing=$missing" | tee -a "$GITHUB_OUTPUT"
+          if [ -n "$missing" ] && [ "$GITHUB_REF_NAME" = main ]; then
+            echo "::warning::develop published no complete set of images for this commit, so production gets images that staging did not run."
+          fi
 
       - name: Fetch the images this run tested
         if: steps.published.outputs.chart == '' && steps.published.outputs.missing

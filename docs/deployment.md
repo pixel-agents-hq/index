@@ -43,7 +43,7 @@ them surprises you:
 
 | Workflow | Trigger | What it does |
 |---|---|---|
-| `advance-main.yml` | manual dispatch | The promotion. Refuses anything that isn't a fast-forward, and refuses a `develop` whose checks aren't green. |
+| `advance-main.yml` | manual dispatch | The promotion. Refuses anything that isn't a fast-forward, and refuses a `develop` whose checks aren't green. Only push-triggered workflows and other apps' checks count: a failed backup, vendor update or cleanup does not block it. |
 | `main-pr-guard.yml` | every pull request | Fails on any pull request based on `main`, passes on every other base. This is the *block* — add it as a required status check (see the [setup checklist](#setup-checklist)). |
 | `main-pr-reject.yml` | pull request into `main` | Closes it and comments explaining where it belongs. This is the *explanation*, not the block. |
 
@@ -911,7 +911,9 @@ has passed:
 
 CI then waits up to 25 minutes for the environment's `/api/v1/meta` to report the pushed
 commit or a newer one. On `develop`, **Advance main** refuses to run until that check
-passes. If it times out, fix the deployment and re-run the failed job: it only waits again.
+passes. It proves only that the API answers with the new commit, not that the renderer and
+web rollouts finished: check those in the cluster. If it times out, fix the deployment and
+re-run the failed job: it only waits again.
 
 **To roll back**, pin an earlier version of the channel: `--version` with Helm, or
 `ref: { tag: 0.1.0-main.122 }` in place of the `semver` fields with Flux. Each version names

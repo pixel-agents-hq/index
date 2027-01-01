@@ -40,9 +40,11 @@ permissions:
   # Deliberately empty of `contents: write`. GITHUB_TOKEN is not what pushes
   # here — ADVANCE_MAIN_TOKEN is — and granting write to a token that cannot
   # get past the ruleset anyway would only make the failure less obvious.
-  # `checks: read` is for reading develop's verdict, below.
+  # `checks: read` is for reading develop's verdict, below, and `actions: read`
+  # for telling which checks came from a push.
   contents: read
   checks: read
+  actions: read
 
 # Two promotions racing would have the second one fail its fast-forward check
 # rather than do damage, but a queued run is a clearer outcome than a red one.
@@ -140,27 +142,32 @@ jobs:
           REPO: ${{ github.repository }}
           SHA: ${{ steps.tips.outputs.develop }}
           SKIP: ${{ inputs.skip_ci_check }}
-          # This job's own name, as set on line ~55. develop's tip is often the
-          # commit this very run was dispatched against, so its own check run
-          # — still "in_progress" while this step is running — would otherwise
-          # count itself as a reason develop is not green.
-          SELF_JOB: "Fast-forward main onto develop"
         run: |
           set -euo pipefail
-          runs="$(gh api "repos/$REPO/commits/$SHA/check-runs" --paginate \
-            --jq '.check_runs[] | select(.name != env.SELF_JOB) | [.name, (.status), (.conclusion // "")] | @tsv')"
+          # Scheduled and manually started workflows (the backup, the vendor
+          # update, this one) put their checks on develop's tip too, and say
+          # nothing about the commit. So an Actions check counts only if a push
+          # started its run; checks of other apps belong to no run and count.
+          #
+          # Plain assignments, so that an API error ends the step. Checks before
+          # runs, so that the run of every check listed is known.
+          checks="$(gh api "repos/$REPO/commits/$SHA/check-runs?per_page=100" --paginate \
+            --jq '.check_runs[] | ["check", .check_suite.id, .name, .status, (.conclusion // "")] | @tsv')"
+          runs="$(gh api "repos/$REPO/actions/runs?head_sha=$SHA&per_page=100" --paginate \
+            --jq '.workflow_runs[] | ["run", .check_suite_id, .name, .status, (.conclusion // ""), .event, .path] | @tsv')"
 
-          # neutral and skipped are passes: a job that correctly decided it had
-          # nothing to do is not a reason to hold production back.
-          bad="$(printf '%s\n' "$runs" | awk -F'\t' '
-            NF == 0 { next }
-            $2 != "completed" { print $1 " (" $2 ")"; next }
-            $3 != "success" && $3 != "neutral" && $3 != "skipped" { print $1 " (" $3 ")" }
+          # The runs are judged as well as their checks: a job that still waits
+          # for another one has no check yet. neutral and skipped are passes: a
+          # job that correctly decided it had nothing to do is not a reason to
+          # hold production back.
+          bad="$(printf '%s\n' "$runs" "$checks" | awk -F'\t' '
+            $1 == "run" && $6 != "push" { ignored[$2]; next }
+            $1 == "run" && $7 == ".github/workflows/ci.yml" { ci = 1 }
+            NF == 0 || $2 in ignored { next }
+            $4 != "completed" { print $3 " (" $4 ")"; next }
+            $5 != "success" && $5 != "neutral" && $5 != "skipped" { print $3 " (" $5 ")" }
+            END { if (!ci) print "CI did not run for a push of this commit" }
           ')"
-
-          if [ -z "$runs" ]; then
-            bad="no checks ran on this commit at all"
-          fi
 
           if [ -z "$bad" ]; then
             echo "All checks on $SHA are green."
