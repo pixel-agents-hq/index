@@ -98,15 +98,15 @@ Dockerfile needs files from `packages/layout-core` and, for `api`/`renderer`,
 | `postgres` | `postgres:17-alpine` | — | 512M | Off-the-shelf. |
 | `api` | `node:22-alpine` | `postgres` (healthy) | 512M | Ordinary Node service — no browser, no heavy deps. |
 | `renderer` | `mcr.microsoft.com/playwright` (pinned to the workspace's own Playwright version) | — | 2G / 2 cpu | The one service running a real browser against user-controlled input — the only limit here that isn't just tidiness. |
-| `web` | `node:22-alpine` (build) → `nginx:alpine` (runtime) | pinned webview source/assets at build time | 128M | Static files behind nginx; no browser at runtime. |
+| `web` | `node:22-alpine` (build) → `nginxinc/nginx-unprivileged:alpine` (runtime) | pinned webview source/assets at build time | 128M | Static files behind nginx; no browser at runtime. |
 
 `api` waits on `postgres` reporting healthy (`depends_on: condition: service_healthy`)
 before it starts; nothing waits on `renderer` at boot — a preview request simply fails
 until it's up.
 
 **Configuration is environment, always.** No hostname, domain or deployment-specific
-string is compiled into any image. `web`'s API base URL is build-time config
-(`VITE_API_BASE_URL`); `api` takes `DATABASE_URL`, `RENDERER_URL`, `PUBLIC_WEB_ORIGIN`,
+string is compiled into any image. `web` takes its API base URL from `API_BASE_URL` when
+the container starts (Pages and Vercel builds bake in `VITE_API_BASE_URL`); `api` takes `DATABASE_URL`, `RENDERER_URL`, `PUBLIC_WEB_ORIGIN`,
 `PUBLIC_API_ORIGIN` and the Discord credentials from the environment and validates all
 of them at boot — a misconfigured deployment fails once, loudly, with every missing
 value listed together, not one restart per missing value. This is also why

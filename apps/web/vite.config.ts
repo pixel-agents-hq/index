@@ -172,8 +172,27 @@ function vendorPreviewAssets(): Plugin {
   };
 }
 
+/**
+ * Load `/config.js` ahead of the bundle on every page, so the Docker image can
+ * set the API address when the container starts (`runtime-config.sh` writes the
+ * file, `client.ts` reads it).
+ *
+ * Only the Dockerfile turns this on. Pages and Vercel have nothing that would
+ * write the file, so their pages must not ask for it.
+ */
+function runtimeConfigScript(base: string): Plugin {
+  return {
+    name: 'runtime-config-script',
+    apply: 'build',
+    transformIndexHtml: () => [
+      { tag: 'script', attrs: { src: `${base}config.js` }, injectTo: 'head-prepend' },
+    ],
+  };
+}
+
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), '');
+  const base = env.VITE_BASE_PATH || '/';
   return {
     plugins: [
       liveOfficeAssets(HERE),
@@ -181,6 +200,7 @@ export default defineConfig(({ mode }) => {
       react(),
       ghPagesSpaFallback(),
       vendorPreviewAssets(),
+      ...(env.RUNTIME_CONFIG === 'true' ? [runtimeConfigScript(base)] : []),
     ],
     // Belt as well as braces. A production build cannot contain the manifest at
     // all (see above), so this is redundant today — but it is the guard that
@@ -206,7 +226,7 @@ export default defineConfig(({ mode }) => {
     // Deliberately not hardcoded: a self-hoster forking this under a
     // different repo name needs a different value, set via VITE_BASE_PATH
     // at build time (see .github/workflows/pages.yml).
-    base: env.VITE_BASE_PATH || '/',
+    base,
     build: {
       outDir: 'dist',
       rollupOptions: {

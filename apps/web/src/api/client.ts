@@ -2,9 +2,9 @@
  * A thin fetch wrapper for the public layout API (#6), extended for
  * authenticated calls (#15). No hostname lives here or anywhere else in
  * this app — `VITE_API_BASE_URL` is build-time config with a documented
- * local-dev default (see `.env.example`), so a self-hoster's deployment
- * never has to grep the source for a hardcoded domain and replace it with
- * their own.
+ * local-dev default (see `.env.example`), and the Docker image can override
+ * it at startup (`runtime-config.sh`), so a self-hoster's deployment never
+ * has to grep the source for a hardcoded domain and replace it with their own.
  */
 import type { OpenApiDocument } from './openapi';
 import type {
@@ -28,7 +28,11 @@ import type {
 // every request into a same-origin call against the Pages domain itself —
 // a confusing 404 instead of the clear "unreachable" message this is meant
 // to produce.
-const API_BASE_URL: string = import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000';
+//
+// The runtime value comes first: only the Docker image sets it, and there it
+// has to win over whatever the image was built with.
+const API_BASE_URL: string =
+  window.__PIXEL_INDEX_CONFIG__?.apiBaseUrl || import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000';
 
 export interface ValidationIssue {
   code: string;
