@@ -122,7 +122,23 @@ jobs:
             echo "::warning::This backup has layouts only. The API at $API_BASE_URL is too old to include custom assets and soundtracks: update it." | tee -a "$GITHUB_STEP_SUMMARY"
           fi
           if [ "$(stat -c%s backup.zip)" -gt 50000000 ]; then
-            echo "::warning::This backup is larger than 50 MB, the import's default limit and about what the API's default memory limit can handle. Raise both, MAX_IMPORT_BYTES and the container memory." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "::warning::This backup is larger than 50 MB, the import's default limit. Raise MAX_IMPORT_BYTES on the API before restoring it." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+          # Last, and after the upload: an incomplete backup is kept, but has to be noticed.
+          missing() { jq -r --arg kind "$1" '.[$kind] // [] | map(.id) | join(", ")' <<<"$manifest"; }
+          reasons() { jq -r --arg kind "$1" '.[$kind] // [] | .[] | "- \(.id): \(.reason)"' <<<"$manifest"; }
+          omitted="$(missing omittedAssets)"
+          failed="$(missing failedAssets)"
+          if [ -n "$omitted$failed" ]; then
+            {
+              [ -z "$omitted" ] || echo "::error::Assets left out of this backup by the API's limits: $omitted"
+              reasons omittedAssets
+              [ -z "$failed" ] || echo "::error::Damaged assets that could not be backed up: $failed"
+              reasons failedAssets
+              echo "Everything else was saved. See docs/deployment.md, 'When backup.yml reports missing assets'."
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
           fi
 
       - name: Summarise

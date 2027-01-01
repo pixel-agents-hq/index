@@ -221,6 +221,18 @@ Unlike `vendor-update.yml` there is no `seed/`-only fallback: a backup of four d
 layouts is not a backup of production, so the job refuses outright with no
 `PRODUCTION_API_BASE_URL` set rather than quietly running against nothing.
 
+*When `backup.yml` reports missing assets*, it has still uploaded the backup, with every layout and
+soundtrack and all other assets. It fails so that you notice, and lists the asset IDs with the reason:
+
+- **Left out by a limit.** The API builds the zip in memory, so it adds assets smallest first until
+  `MAX_BACKUP_BYTES` is reached, and skips any with more pixels than `MAX_BACKUP_ASSET_PIXELS` over
+  all its variants or that come up after `BACKUP_ASSET_TIME_MS`. Raise the limit named in the
+  reason, and the container's memory with it. If the asset is abuse, delete it.
+- **Damaged.** Its row in the database has no variants or lacks a sprite. The API log has the error.
+  Repair it, or delete the asset.
+
+Only one backup is made at a time: a request during another one gets a `409`.
+
 **A fourth reader: `ci.yml`.** After a push to `main` it waits until this API runs the
 pushed commit, see [Published versions](#published-versions). Unset fails that check.
 
@@ -348,7 +360,8 @@ What the import does:
 - **Characters published as a profile need the renderer**, which draws them again with the
   pinned Pixel Agents. If it is down they are listed under `failed`: start it and repeat the import.
 - **An asset's original upload is not restored.** The asset looks and works the same, but the
-  database then holds the rebuilt files. These can be larger than the original: if one is
+  database then holds the rebuilt files. If the asset is still there and has not changed, its
+  original upload stays. Rebuilt files can be larger than the original: if one is
   rejected for its size, raise `MAX_ASSET_ZIP_BYTES` and repeat the import.
 - **Backups made before custom assets and soundtracks were included still work.** They restore
   the layouts.
@@ -467,14 +480,18 @@ than one restart per missing value.
 
 Tuning knobs with working defaults you can usually ignore: `API_HOST`, `API_PORT`,
 `LOG_LEVEL`, `API_BODY_LIMIT_BYTES`, `MAX_LAYOUT_BYTES`, `MAX_IMPORT_BYTES`,
+`MAX_BACKUP_BYTES`, `MAX_BACKUP_ASSET_PIXELS`, `BACKUP_ASSET_TIME_MS`,
 `MAX_SUBMISSIONS_PER_USER_PER_DAY`, `RATE_LIMIT_*`, `ACCESS_TOKEN_TTL_MS`,
 `REFRESH_TOKEN_TTL_MS`, `LOGIN_CODE_TTL_MS`, `PIXEL_AGENTS_DIR`.
 `services/api/src/config.ts` is the authoritative list. `MAX_IMPORT_BYTES` (default 50MB)
 is the one exception to `API_BODY_LIMIT_BYTES` above (#63) — `POST
 /api/v1/admin/backup/import`'s own, larger body-size cap, since it accepts a zip of
 everything users published. An asset usually takes a few kilobytes, and `backup.yml` warns when
-a backup outgrows the default. The API builds and reads the zip in memory, so raise the
-container's memory limit too (512 MiB by default) before a backup grows much beyond 50MB.
+a backup outgrows the default. `MAX_BACKUP_BYTES` (default 45MB), `MAX_BACKUP_ASSET_PIXELS`
+(default 2 million) and `BACKUP_ASSET_TIME_MS` (default 1 minute) bound what `GET
+/api/v1/admin/backup` puts into one. The first two fit a container limited to 512 MiB, so raise
+that limit along with them. The third keeps the response ahead of a proxy's timeout, which is 100
+seconds at Cloudflare. The Helm chart has no values for these yet.
 
 ### The `web` container
 

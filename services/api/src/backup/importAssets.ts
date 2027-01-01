@@ -11,18 +11,20 @@
  * person's work, not an older copy of this one.
  *
  * An asset's file is the one the export rebuilt (`buildAssetUpload`), not the
- * original upload, so after a restore `rawZip` holds the rebuilt one and
- * `requestedAssetId` is the asset id itself. Everything published is the same,
+ * original upload, so a restored row has the rebuilt one in `rawZip` and the
+ * asset id itself in `requestedAssetId`. A row that still has the same content
+ * keeps both. Everything published is the same,
  * down to the pixel, except the PNG names in a furniture manifest. A character
  * profile is composed again, so its pixels are those of the Pixel Agents
  * pinned now.
  */
 
 import { Readable } from 'node:stream';
+import { isDeepStrictEqual } from 'node:util';
 
 import { knownFurnitureIds, withFormats } from '@pixel-index/layout-core';
 import { Ajv2020, type ValidateFunction } from 'ajv/dist/2020.js';
-import { and, eq, isNull } from 'drizzle-orm';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import type { FromSchema } from 'json-schema-to-ts';
 import type JSZip from 'jszip';
 
@@ -47,8 +49,10 @@ export interface ImportContext {
   reason: string | null;
 }
 
-/** Far more than the manifest or an entry's JSON needs; only there to stop a zip bomb. */
-export const MAX_JSON_BYTES = 64 * 1024;
+/** Far more than an entry's JSON needs; only there to stop a zip bomb. */
+const MAX_JSON_BYTES = 64 * 1024;
+/** The same for manifest.json, which can list thousands of assets that were left out. */
+export const MAX_MANIFEST_BYTES = 5_000_000;
 
 const creditProperties = {
   author: { type: 'string', minLength: 1, maxLength: 60 },
@@ -134,6 +138,13 @@ export function restoredCreatedAt(value: string | undefined): { createdAt?: Date
   return { createdAt };
 }
 
+/** Equal apart from the PNG names, which are the one thing a rebuilt furniture manifest changes. */
+function samePublishedManifest(stored: unknown, decoded: unknown): boolean {
+  const comparable = (manifest: unknown) =>
+    JSON.parse(JSON.stringify(manifest, (key, value: unknown) => (key === 'file' ? undefined : value))) as unknown;
+  return isDeepStrictEqual(comparable(stored), comparable(decoded));
+}
+
 export async function importAsset(
   { config, db, zip, actor, reason }: ImportContext,
   assetId: string,
@@ -168,6 +179,7 @@ export async function importAsset(
         .select({
           id: schema.customAssets.id,
           name: schema.customAssets.name,
+          manifest: schema.customAssets.manifest,
           source: schema.customAssets.source,
           authorUserId: schema.customAssets.authorUserId,
           deletedAt: schema.customAssets.deletedAt,
@@ -179,6 +191,23 @@ export async function importAsset(
       }
       if (existing && existing.authorUserId !== authorUserId) {
         throw ApiError.conflict('this id belongs to another author here');
+      }
+
+      // Already this asset? Then its original upload stays, rather than being
+      // replaced by the rebuilt one. Postgres compares the sprites, so that
+      // the stored ones never have to be loaded.
+      let unchanged = false;
+      if (existing && samePublishedManifest(existing.manifest, decoded.manifest)) {
+        const [same] = await tx
+          .select({ id: schema.customAssets.id })
+          .from(schema.customAssets)
+          .where(
+            and(
+              eq(schema.customAssets.id, existing.id),
+              sql`${schema.customAssets.sprites} = ${JSON.stringify(decoded.sprites)}::jsonb`,
+            ),
+          );
+        unchanged = same !== undefined;
       }
 
       const columns = {
@@ -198,7 +227,11 @@ export async function importAsset(
           ? await tx
               .update(schema.customAssets)
               // The download routes' ETag is updatedAt.
-              .set({ ...columns, updatedAt: new Date() })
+              .set(
+                unchanged
+                  ? { tags: decoded.tags, deletedAt: null, ...createdAt }
+                  : { ...columns, updatedAt: new Date() },
+              )
               .where(eq(schema.customAssets.id, existing.id))
               .returning({ id: schema.customAssets.id })
           : await tx

@@ -65,7 +65,7 @@ import {
   importAsset,
   type ImportContext,
   importSoundtrack,
-  MAX_JSON_BYTES,
+  MAX_MANIFEST_BYTES,
   readEntry,
   restoredCreatedAt,
 } from './importAssets.js';
@@ -128,7 +128,7 @@ async function assertSupportedVersion(zip: JSZip): Promise<void> {
   if (!zip.file('manifest.json')) return;
   let version: unknown;
   try {
-    const text = (await readEntry(zip, 'manifest.json', MAX_JSON_BYTES)).toString('utf8');
+    const text = (await readEntry(zip, 'manifest.json', MAX_MANIFEST_BYTES)).toString('utf8');
     version = (JSON.parse(text) as { schemaVersion?: unknown } | null)?.schemaVersion;
   } catch {
     // Reported below, like a manifest without a version.

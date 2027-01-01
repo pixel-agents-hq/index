@@ -3,6 +3,8 @@
  * the real routes, from one database into another.
  */
 
+import { randomBytes } from 'node:crypto';
+import http from 'node:http';
 import { crc32 } from 'node:zlib';
 
 import { bundledLayoutRevision } from '@pixel-index/layout-core';
@@ -379,7 +381,166 @@ describe('a backup of everything users published', () => {
   });
 });
 
+async function manifestOf(payload: Buffer): Promise<BackupManifest> {
+  return JSON.parse((await (await JSZip.loadAsync(payload)).file('manifest.json')?.async('string')) ?? '') as BackupManifest;
+}
+
+describe('a backup that cannot hold everything', () => {
+  it('leaves out the assets that do not fit, however early they were published, and never anything else', async () => {
+    const { ana } = await publishEverything(source);
+    // Noise, so about 4 bytes a pixel; nothing else here comes near it.
+    const noise = new PNG({ width: 128, height: 128 });
+    noise.data = randomBytes(noise.data.length);
+    const big = (id: string) =>
+      untidyZip(
+        { id, name: id, category: 'decor', type: 'asset', file: 'a.png', width: 128, height: 128, footprintW: 1, footprintH: 1 },
+        { 'a.png': PNG.sync.write(noise) },
+      );
+    await uploadAsset(source, ana, await big('BIG_1'));
+    await uploadAsset(source, ana, await big('BIG_2'));
+    await source.harness.db
+      .update(schema.customAssets)
+      .set({ id: '00000000-0000-4000-8000-000000000000' })
+      .where(eq(schema.customAssets.assetId, 'BIG_1'));
+
+    source.config.maxBackupBytes = 60_000;
+    const zip = await backup(source);
+    const manifest = await manifestOf(zip);
+    expect(manifest).toMatchObject({ count: 1, assets: 9, soundtracks: 2, failedAssets: [] });
+    expect(manifest.omittedAssets?.sort((a, b) => a.id.localeCompare(b.id))).toEqual(
+      ['BIG_1', 'BIG_2'].map((id) => ({ id, reason: 'the backup is full (MAX_BACKUP_BYTES)' })),
+    );
+    // What is there is a normal backup.
+    expect((await restore(target, zip)).assets).toEqual({ created: 9, updated: 0, failed: [] });
+
+    source.config.maxBackupBytes = 0;
+    expect(await manifestOf(await backup(source))).toMatchObject({ count: 1, assets: 0, soundtracks: 2 });
+  });
+
+  it('does not even load an asset with too many pixels, and stops when time is up', async () => {
+    await publishEverything(source);
+    source.config.maxBackupAssetPixels = 16 * 32 * 6 - 1;
+    const manifest = await manifestOf(await backup(source));
+    expect(manifest.omittedAssets?.map(({ id }) => id).sort()).toEqual(['MY_CAT', 'MY_FAN', 'MY_HERO', 'MY_PC', 'MY_PC_2', 'NIGHT_OWL']);
+    expect(manifest.omittedAssets?.[0]?.reason).toContain('MAX_BACKUP_ASSET_PIXELS');
+    expect(manifest.assets).toBe(3);
+
+    source.config.backupAssetTimeMs = 0;
+    const late = await manifestOf(await backup(source));
+    expect(late).toMatchObject({ count: 1, assets: 0, soundtracks: 2 });
+    expect(late.omittedAssets).toHaveLength(9);
+    expect(late.omittedAssets?.[0]?.reason).toContain('BACKUP_ASSET_TIME_MS');
+  });
+
+  it('names the assets that are damaged in the database, and saves the rest', async () => {
+    await publishEverything(source);
+    const damage = (assetId: string, columns: Partial<schema.NewCustomAsset>) =>
+      source.harness.db.update(schema.customAssets).set(columns).where(eq(schema.customAssets.assetId, assetId));
+    await damage('MY_CHAIR', { manifest: [] });
+    await damage('MY_LAMP', { manifest: {} });
+    await damage('MY_CAT', { sprites: {} });
+    await damage('MY_HERO', { sprites: { MY_HERO: {} } });
+    const { MY_PC_BACK: _lost, ...sprites } = (
+      await source.harness.db.select().from(schema.customAssets).where(eq(schema.customAssets.assetId, 'MY_PC'))
+    )[0]?.sprites as Record<string, unknown>;
+    await damage('MY_PC', { sprites });
+
+    const zip = await backup(source);
+    const manifest = await manifestOf(zip);
+    expect(manifest).toMatchObject({ count: 1, assets: 4, soundtracks: 2, omittedAssets: [] });
+    expect(manifest.failedAssets?.map(({ id }) => id).sort()).toEqual(['MY_CAT', 'MY_CHAIR', 'MY_HERO', 'MY_LAMP', 'MY_PC']);
+    expect(manifest.failedAssets).toContainEqual({ id: 'MY_PC', reason: 'the sprite of MY_PC_BACK is missing' });
+    expect((await restore(target, zip)).assets).toEqual({ created: 4, updated: 0, failed: [] });
+  });
+});
+
+describe('one backup at a time', () => {
+  const KEY = 'k'.repeat(32);
+  const headers = { 'x-backup-api-key': KEY };
+  const request = () => source.app.inject({ method: 'GET', url: '/api/v1/admin/backup', headers });
+  beforeEach(() => {
+    source.config.backupApiKey = KEY;
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('answers a second one with a 409, and the next one normally', async () => {
+    const both = await Promise.all([request(), request()]);
+    expect(both.map((response) => response.statusCode).sort()).toEqual([200, 409]);
+    expect((await request()).statusCode).toBe(200);
+  });
+
+  it('is free again after an error', async () => {
+    vi.spyOn(source.harness.client, 'query').mockRejectedValueOnce(new Error('connection lost'));
+    expect((await request()).statusCode).toBe(500);
+    expect((await request()).statusCode).toBe(200);
+  });
+
+  /** Starts a backup, and lets the client leave while the API waits for the database. */
+  async function leaveDuring(headers: Record<string, string>): Promise<() => void> {
+    let resume: () => void = () => undefined;
+    const paused = new Promise<void>((resolve) => (resume = resolve));
+    const { client } = source.harness;
+    const query = client.query.bind(client);
+    const spy = vi.spyOn(client, 'query').mockImplementation(async (...args) => {
+      await paused;
+      return query(...args);
+    });
+    const closed = new Promise<void>((resolve) =>
+      source.app.server.once('request', (_request, response) => response.once('close', resolve)),
+    );
+
+    const address = await source.app.listen({ port: 0, host: '127.0.0.1' });
+    const leaving = http.get(`${address}/api/v1/admin/backup`, { headers });
+    leaving.on('error', () => undefined);
+    await vi.waitFor(() => expect(spy).toHaveBeenCalled());
+    leaving.destroy();
+    await closed;
+    return resume;
+  }
+  const isFreeAgain = () =>
+    vi.waitFor(async () => expect((await request()).statusCode).toBe(200), { timeout: 10_000, interval: 50 });
+
+  it('is free again after the client left, but not before the work has stopped', async () => {
+    await publishEverything(source);
+    const resume = await leaveDuring(headers);
+    expect((await request()).statusCode).toBe(409);
+    resume();
+    await isFreeAgain();
+  });
+
+  it('is not taken by a client that left while it was being authenticated', async () => {
+    const resume = await leaveDuring({ authorization: `Bearer ${source.admin}` });
+    resume();
+    await isFreeAgain();
+  });
+});
+
 describe('importing over existing entries', () => {
+  it('keeps the original upload of an asset that is still the same, and replaces it otherwise', async () => {
+    await publishEverything(source);
+    const { db } = source.harness;
+    const rows = async () =>
+      new Map((await db.select().from(schema.customAssets)).map((row) => [row.assetId, { ...row, rawZip: Buffer.from(row.rawZip) }]));
+    const before = await rows();
+    const zip = await backup(source);
+
+    expect((await restore(source, zip)).assets).toEqual({ created: 0, updated: 9, failed: [] });
+    expect(await rows()).toEqual(before);
+    expect(before.get('MY_PC_2')?.requestedAssetId).toBe('MY_PC');
+
+    const chair = before.get('MY_CHAIR_2');
+    const sprites = structuredClone(chair?.sprites) as Record<string, string[][]>;
+    (sprites.MY_CHAIR_2_FRONT?.[0] ?? [])[0] = '#123456';
+    await db.update(schema.customAssets).set({ sprites }).where(eq(schema.customAssets.assetId, 'MY_CHAIR_2'));
+    await restore(source, zip);
+    const after = (await rows()).get('MY_CHAIR_2');
+    expect(after?.sprites).toEqual(chair?.sprites);
+    expect(after?.requestedAssetId).toBe('MY_CHAIR_2');
+    expect(after?.rawZip.equals(chair?.rawZip ?? Buffer.alloc(0))).toBe(false);
+  });
+
   it('brings back what was deleted since, and updates a tune that was published again', async () => {
     const { ana, ben, tune } = await publishEverything(source);
     const zip = await backup(source);

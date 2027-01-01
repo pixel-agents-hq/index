@@ -253,13 +253,22 @@ export async function buildAssetsExportZip(assets: ExportableAsset[]): Promise<B
  * pets are the download as it is. A character's download cannot be uploaded
  * (see the file header: no id, no name), so its sheet gets a manifest, and a
  * character profile is the config `/profile.json` serves.
+ *
+ * Throws for a row that is damaged, where a download leaves out what is missing.
  */
 export async function buildAssetUpload(asset: ExportableAsset): Promise<{ extension: 'zip' | 'json'; bytes: Buffer }> {
-  if (asset.assetKind !== 'character') return { extension: 'zip', bytes: await buildAssetsExportZip([asset]) };
-
   // Not indented: pixel edits could otherwise push it past MAX_PROFILE_BYTES.
-  const profile = profileOf(asset.manifest);
+  const profile = asset.assetKind === 'character' ? profileOf(asset.manifest) : null;
   if (profile) return { extension: 'json', bytes: Buffer.from(JSON.stringify(profile)) };
+
+  const entries = asset.manifest as { id: string }[];
+  if (!Array.isArray(entries) || entries.length === 0) throw new Error('its manifest has no variants');
+  const sprites = asset.sprites as Record<string, unknown> | null;
+  for (const { id } of entries) {
+    const sprite = sprites?.[id];
+    if (!sprite || (Array.isArray(sprite) && sprite.length === 0)) throw new Error(`the sprite of ${id} is missing`);
+  }
+  if (asset.assetKind !== 'character') return { extension: 'zip', bytes: await buildAssetsExportZip([asset]) };
 
   const zip = new JSZip();
   addCharacter(zip, asset, 0);

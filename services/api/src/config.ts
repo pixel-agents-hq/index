@@ -171,6 +171,21 @@ export interface ApiConfig {
    */
   maxImportBytes: number;
   /**
+   * What `GET /api/v1/admin/backup` may collect in memory before it leaves out
+   * further assets (#151). Layouts and soundtracks count towards it but are
+   * never left out. Below `maxImportBytes`, so that the finished zip can be
+   * imported. The defaults of this and the next two hold in a 512 MiB
+   * container; whatever they leave out is named in the backup's manifest.
+   */
+  maxBackupBytes: number;
+  /** The largest single asset the backup rebuilds, in pixels over all its variants: it is decoded whole. */
+  maxBackupAssetPixels: number;
+  /**
+   * How long one backup may spend on assets. Nothing is sent until the zip is
+   * done, and a proxy in front gives up on that (Cloudflare after 100 s).
+   */
+  backupAssetTimeMs: number;
+  /**
    * A static, non-rotating shared secret for `GET /api/v1/admin/backup`
    * (#63), checked against the `X-Backup-Api-Key` header — independently of,
    * and before, the usual Discord-session admin check. Unset by default: a
@@ -626,6 +641,9 @@ export function loadConfig(): ApiConfig {
     // upload's worst case — unlike `bodyLimitBytes`, this is refused before
     // JSON.parse or zip decoding ever runs.
     maxImportBytes: intFromEnv('MAX_IMPORT_BYTES', 50_000_000, problems),
+    maxBackupBytes: intFromEnv('MAX_BACKUP_BYTES', 45_000_000, problems),
+    maxBackupAssetPixels: intFromEnv('MAX_BACKUP_ASSET_PIXELS', 2_000_000, problems),
+    backupAssetTimeMs: intFromEnv('BACKUP_ASSET_TIME_MS', 60_000, problems),
     ...(backupKey ? { backupApiKey: backupKey } : {}),
   };
 
