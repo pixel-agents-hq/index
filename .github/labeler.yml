@@ -67,6 +67,7 @@ area:infra:
           - .github/**
           - .husky/**
           - docker-compose.yml
+          - charts/**
           - tools/**
           - package.json
           - package-lock.json

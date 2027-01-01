@@ -1,0 +1,94 @@
+# Values marked REQUIRED have no usable default: the chart refuses to render
+# without them (see values.schema.json). docs/deployment.md has a walkthrough.
+
+# Images are referenced by digest only, so one chart version always runs exactly
+# one set of images. The digests are written into this file when the chart is
+# packaged; set them yourself only to run images you built.
+images:
+  api:
+    repository: ghcr.io/pixel-agents-hq/pixel-index-api
+    digest: '' # REQUIRED, sha256:…
+  renderer:
+    repository: ghcr.io/pixel-agents-hq/pixel-index-renderer
+    digest: '' # REQUIRED, sha256:…
+  web:
+    repository: ghcr.io/pixel-agents-hq/pixel-index-web
+    digest: '' # REQUIRED unless web.enabled is false, sha256:…
+
+# For private registries, e.g. [{name: my-pull-secret}]
+imagePullSecrets: []
+
+# REQUIRED: where browsers reach the API, e.g. https://api.example.com. Discord's
+# redirect URI is this plus /callback. Also the web frontend's API address and
+# the hostname of the API's HTTPRoute.
+publicApiOrigin: ''
+
+# REQUIRED: every origin allowed to call the API with credentials, e.g.
+# [https://gallery.example.com]. Login errors return to the first one.
+publicWebOrigins: []
+
+# Origins with one wildcard, for per-deploy preview hostnames, e.g.
+# [https://my-project-*-my-team.vercel.app]
+publicWebOriginPatterns: []
+
+# Keys of Secrets that already exist in the release's namespace. The chart never
+# creates one. Pods read them at startup, so restart the API after changing one.
+secrets:
+  databaseUrl: # postgres://user:password@host:5432/database
+    name: '' # REQUIRED
+    key: DATABASE_URL
+  sessionSecret: # 32 characters or more
+    name: '' # REQUIRED
+    key: SESSION_SECRET
+  discordClientSecret:
+    name: '' # REQUIRED
+    key: DISCORD_CLIENT_SECRET
+  discordOauthTokenEncryptionKey: # openssl rand -base64 32
+    name: '' # REQUIRED with discord.guildId, and only valid with it
+    key: DISCORD_OAUTH_TOKEN_ENCRYPTION_KEY
+  backupApiKey: # 32 characters or more
+    name: '' # Empty: GET /api/v1/admin/backup works for logged-in admins only
+    key: BACKUP_API_KEY
+
+# Discord ids are strings: quote them, or YAML rounds them.
+discord:
+  clientId: '' # REQUIRED
+  adminIds: []
+  # Optional community integration: membership gating and roles.
+  guildId: ''
+  inviteUrl: '' # REQUIRED with guildId, and only valid with it
+  moderatorRoleIds: [] # Only valid with guildId
+  membershipCacheTtlMs: 60000
+
+api:
+  # Take the client address from X-Forwarded-For, so rate limits count clients
+  # rather than the proxy. Set to false only if no proxy is in front of the API.
+  trustProxy: true
+  resources:
+    requests: { cpu: 50m, memory: 256Mi }
+    limits: { memory: 512Mi }
+
+renderer:
+  resources:
+    requests: { cpu: 100m, memory: 512Mi }
+    limits: { cpu: '2', memory: 2Gi }
+
+web:
+  # Set to false if the frontend is hosted elsewhere (GitHub Pages, Vercel).
+  enabled: true
+  resources:
+    requests: { cpu: 10m, memory: 32Mi }
+    limits: { memory: 128Mi }
+
+# Gateway API routes for the API (at publicApiOrigin's hostname) and the web frontend.
+httpRoute:
+  enabled: false
+  parentRefs: [] # REQUIRED when enabled, e.g. [{name: my-gateway, namespace: gateway}]
+  webHostname: '' # REQUIRED when enabled with web, e.g. gallery.example.com
+
+# NetworkPolicy peers that may reach the API and the web frontend, e.g. the
+# ingress controller's namespace:
+#   [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ingress}}}]
+# Empty creates no policy for those two. The renderer always has its own: traffic
+# only from the API, and no egress.
+ingressFrom: []

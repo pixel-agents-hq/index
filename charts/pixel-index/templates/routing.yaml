@@ -1,0 +1,44 @@
+{{- $hostnames := dict "api" (urlParse .Values.publicApiOrigin).hostname -}}
+{{- if .Values.web.enabled }}{{ $_ := set $hostnames "web" .Values.httpRoute.webHostname }}{{ end -}}
+{{- range $component, $hostname := $hostnames }}
+{{- $ctx := dict "root" $ "component" $component }}
+{{- if $.Values.httpRoute.enabled }}
+{{- if and (eq $component "web") (not (regexMatch (printf "://%s(:|,|$)" (replace "." "[.]" $hostname)) (join "," $.Values.publicWebOrigins))) }}
+{{- fail "publicWebOrigins must include httpRoute.webHostname, or the API refuses calls from that site" }}
+{{- end }}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ include "pixel-index.name" $ctx }}
+  labels:
+    {{- include "pixel-index.labels" $ctx | nindent 4 }}
+spec:
+  parentRefs:
+    {{- toYaml $.Values.httpRoute.parentRefs | nindent 4 }}
+  hostnames:
+    - {{ $hostname | quote }}
+  rules:
+    - backendRefs:
+        - { name: {{ include "pixel-index.name" $ctx }}, port: 80 }
+{{- end }}
+{{- with $.Values.ingressFrom }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "pixel-index.name" $ctx }}
+  labels:
+    {{- include "pixel-index.labels" $ctx | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "pixel-index.selector" $ctx | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        {{- toYaml . | nindent 8 }}
+      ports:
+        - { protocol: TCP, port: http }
+{{- end }}
+{{- end }}

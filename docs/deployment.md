@@ -6,7 +6,8 @@ frontend, all talking to each other over the compose network. That's deliberatel
 as this repository's own config goes. Putting a real domain and TLS in front of it is a
 separate step, covered here, because there's no one right way to do it — pick the
 reverse proxy you already run, or none at all if `localhost`/a private network is enough
-for your case. See [`ARCHITECTURE.md`](ARCHITECTURE.md) for *why* there are two origins
+for your case. Running Kubernetes instead? Use the Helm chart, see
+[Kubernetes](#kubernetes). See [`ARCHITECTURE.md`](ARCHITECTURE.md) for *why* there are two origins
 to proxy in the first place — this doc only covers the *how*.
 
 Start with **[Environment variables](#environment-variables)** below: it is the
@@ -773,6 +774,85 @@ server {
 Assumes nginx runs on the host (not in the compose network) talking to the ports
 `WEB_PORT`/`API_PORT_HOST` expose — adjust `proxy_pass` to the container's compose
 network address if you run nginx as its own service instead.
+
+## Kubernetes
+
+The Helm chart in [`charts/pixel-index`](../charts/pixel-index/values.yaml) runs the API,
+the renderer and the web frontend, and works in a namespace that enforces the
+`restricted` Pod Security Standard. It contains no Postgres, so no upgrade or uninstall can
+touch your data: bring your own, as `DATABASE_URL`.
+
+**1. Create the secrets.** The chart refers to existing Secrets by name and never creates
+one. By default it reads the keys used here; each can be renamed with `secrets.*.key`.
+
+```bash
+kubectl create namespace pixel-index
+kubectl -n pixel-index create secret generic pixel-index \
+  --from-literal=DATABASE_URL='postgres://user:password@host:5432/pixel_index' \
+  --from-literal=DISCORD_CLIENT_SECRET='…' \
+  --from-literal=SESSION_SECRET="$(openssl rand -base64 48)"
+```
+
+**2. Write `my-values.yaml`.** These are the required values, plus the optional routes:
+
+```yaml
+publicApiOrigin: https://api.example.com
+publicWebOrigins: [https://gallery.example.com]
+secrets:
+  databaseUrl: { name: pixel-index }
+  sessionSecret: { name: pixel-index }
+  discordClientSecret: { name: pixel-index }
+discord:
+  clientId: '1234567890123456789'
+# Without these, point your own Ingress at the Services <release>-api and
+# <release>-web, both on port 80.
+httpRoute:
+  enabled: true
+  parentRefs: [{ name: my-gateway, namespace: gateway }]
+  webHostname: gallery.example.com
+```
+
+The remaining settings from [the table above](#c-the-self-hosted-backend--env) are under
+`discord`, `publicWebOriginPatterns`, `api.trustProxy` and `secrets`, explained in
+[`values.yaml`](../charts/pixel-index/values.yaml). Quote Discord ids: YAML reads a bare
+one as a number, and the chart rejects it.
+
+**3. Install.** Images are referenced by digest only. A packaged chart has the digests
+written in. This repository's own copy does not, so to install from a checkout, build and
+push the three images, then set each `images.<component>.repository` and `.digest`.
+
+```bash
+helm upgrade --install pixel-index ./charts/pixel-index -n pixel-index -f my-values.yaml
+```
+
+Worth knowing:
+
+- **Changing a value restarts the pods that use it. Changing a Secret does not:** run
+  `kubectl -n pixel-index rollout restart deployment/pixel-index-api`.
+- **The API migrates the database each time it starts.** An upgrade starts the new pod before
+  stopping the old one, so a resource quota needs room for a second copy of each pod.
+  Migrations only go forward: a rollback brings back the old images, not the old schema.
+- **The renderer accepts traffic only from the API and has no egress.** This is a
+  `NetworkPolicy`, so it needs a network plugin that enforces them.
+- **If your namespace denies ingress by default,** list your ingress controller in
+  `ingressFrom`. That admits it to the API and the web frontend, and nothing else.
+- **`web.enabled: false`** leaves the frontend out, for a gallery hosted on GitHub Pages or
+  Vercel.
+
+### Packaging the chart
+
+These are the only values that change per release:
+
+| Where | Value |
+|---|---|
+| `values.yaml`: `images.{api,renderer,web}.digest` | `sha256:…` of each pushed image |
+| `helm package --version` | The chart version |
+| `helm package --app-version` | The commit the images were built from |
+
+```bash
+DIGEST=sha256:… yq -i '.images.api.digest = strenv(DIGEST)' charts/pixel-index/values.yaml
+helm package charts/pixel-index --version 0.1.0-example.1 --app-version "$(git rev-parse HEAD)"
+```
 
 ## No reverse proxy at all
 

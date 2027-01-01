@@ -63,7 +63,8 @@ optional but recommended: without it, `GET /` and `GET /api/v1/meta` report
 for why it has to be passed at build time.
 
 Putting a real domain and TLS in front of it is a deliberately separate step — see
-[`docs/deployment.md`](docs/deployment.md) for Traefik, Caddy, and plain nginx.
+[`docs/deployment.md`](docs/deployment.md) for Traefik, Caddy, and plain nginx. For
+Kubernetes there is a [Helm chart](docs/deployment.md#kubernetes) instead.
 
 ## Architecture
 

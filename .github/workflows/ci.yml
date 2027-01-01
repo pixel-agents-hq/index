@@ -302,6 +302,224 @@ jobs:
             echo "refused: $bad"
           done
 
+  helm-chart:
+    name: Helm chart lints and renders
+    runs-on: ubuntu-latest
+    # The fast half of the chart's checks; `helm-install` below runs the chart.
+    env:
+      # Any well-formed digest does: nothing is pulled here.
+      DIGEST: sha256:0000000000000000000000000000000000000000000000000000000000000000
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: The chart refuses to render without its image digests
+        run: |
+          if out=$(helm template pixel-index charts/pixel-index -f charts/pixel-index/ci/values.yaml 2>&1); then echo "rendered"; exit 1; fi
+          for image in api renderer web; do
+            echo "$out" | grep "/images/$image/digest" || { echo "no clear message for $image: $out"; exit 1; }
+          done
+
+      # As publishing does it: the digests become part of the chart.
+      - name: Write image digests into the chart
+        run: yq -i '.images[].digest = strenv(DIGEST)' charts/pixel-index/values.yaml
+
+      - name: Lint the chart
+        run: helm lint --strict charts/pixel-index -f charts/pixel-index/ci/values.yaml
+
+      - name: Install kubeconform
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/kubeconform.tgz" https://github.com/yannh/kubeconform/releases/download/v0.8.0/kubeconform-linux-amd64.tar.gz
+          echo "9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883  $RUNNER_TEMP/kubeconform.tgz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/kubeconform.tgz" -C "$RUNNER_TEMP" kubeconform
+
+      - name: The rendered manifests are valid
+        run: |
+          render() { helm template pixel-index charts/pixel-index -f charts/pixel-index/ci/values.yaml "$@"; }
+          validate() {
+            "$RUNNER_TEMP/kubeconform" -strict -summary -kubernetes-version 1.36.4 -schema-location default \
+              -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/30883252474b5f2f5eba6a187d7bdc40da0678da/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' "$1"
+          }
+          render > "$RUNNER_TEMP/full.yaml"
+          validate "$RUNNER_TEMP/full.yaml"
+          render --set web.enabled=false,images.web.digest=,httpRoute.enabled=false,httpRoute.webHostname=,ingressFrom=null > "$RUNNER_TEMP/small.yaml"
+          validate "$RUNNER_TEMP/small.yaml"
+          # Only what was asked for: no web, no routes, and the renderer's policy alone.
+          [ "$(grep -c '^kind: NetworkPolicy' "$RUNNER_TEMP/small.yaml")" -eq 1 ]
+          if grep -E 'component: web|kind: HTTPRoute' "$RUNNER_TEMP/small.yaml"; then exit 1; fi
+
+      - name: The chart rejects incomplete or contradictory values
+        run: |
+          refuse() { # expected in the message, then the overrides
+            want=$1; shift
+            if out=$(helm template pixel-index charts/pixel-index -f charts/pixel-index/ci/values.yaml "$@" 2>&1); then echo "accepted: $*"; exit 1; fi
+            echo "$out" | grep -q -- "$want" || { echo "no clear message for: $*"; echo "$out"; exit 1; }
+            echo "refused: $*"
+          }
+          refuse /publicApiOrigin --set publicApiOrigin=
+          refuse /publicApiOrigin --set publicApiOrigin=https://api.example.com/
+          refuse publicWebOrigins --set publicWebOrigins=null
+          for secret in databaseUrl sessionSecret discordClientSecret discordOauthTokenEncryptionKey; do
+            refuse "/secrets/$secret/name" --set "secrets.$secret.name="
+          done
+          refuse /discord/clientId --set discord.clientId=
+          refuse /discord/inviteUrl --set discord.inviteUrl=
+          refuse /discord/inviteUrl --set discord.guildId=
+          # Unquoted, YAML reads an id as a number and would round it.
+          refuse /discord/guildId --set discord.guildId=111111111111111111
+          refuse parentRefs --set httpRoute.parentRefs=null
+          refuse /httpRoute/webHostname --set httpRoute.webHostname=
+          refuse 'must include httpRoute.webHostname' --set httpRoute.webHostname=other.example.com
+
+  helm-install:
+    name: Helm chart installs (kind + real Postgres)
+    runs-on: ubuntu-latest
+    # Installs the chart, with images built from this commit, into a throwaway
+    # cluster whose namespace enforces the `restricted` Pod Security Standard,
+    # a default-deny ingress policy and a quota on requests. kind and kubectl
+    # come with the runner. See charts/pixel-index/ci/ for the surroundings.
+    env:
+      # kind's own network plugin enforces NetworkPolicy. The network checks
+      # below would notice if it stopped: each has a counterpart that must fail.
+      NODE_IMAGE: kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed
+      GATEWAY_API: https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.1/standard-install.yaml
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      # A registry rather than `kind load`: the chart takes images by digest
+      # only, and a digest exists once an image has been pushed somewhere.
+      - name: Start a registry and build the images into it
+        run: |
+          docker run -d --name registry -p 127.0.0.1:5001:5000 registry:3
+          docker buildx create --use --driver docker-container --driver-opt network=host
+          build() { # component, Dockerfile, further arguments
+            local component=$1 file=$2; shift 2
+            docker buildx build -f "$file" --metadata-file "$RUNNER_TEMP/$component.json" \
+              --output "type=image,name=localhost:5001/pixel-index-$component,push=true,compression=uncompressed" \
+              "$@" . > "$RUNNER_TEMP/$component.log" 2>&1
+          }
+          build api services/api/Dockerfile --build-arg "API_COMMIT=$GITHUB_SHA" & api=$!
+          build renderer services/renderer/Dockerfile & renderer=$!
+          build web apps/web/Dockerfile & web=$!
+          failed=0
+          for component in api renderer web; do
+            wait "${!component}" || { failed=1; cat "$RUNNER_TEMP/$component.log"; }
+          done
+          exit "$failed"
+
+      - name: Create the cluster
+        run: |
+          kind create cluster --image "$NODE_IMAGE" --wait 2m
+          docker network connect kind registry
+          docker exec kind-control-plane mkdir -p /etc/containerd/certs.d/localhost:5001
+          echo '[host."http://registry:5000"]' | docker exec -i kind-control-plane cp /dev/stdin /etc/containerd/certs.d/localhost:5001/hosts.toml
+          kubectl apply --server-side -f "$GATEWAY_API"
+          kubectl apply -f charts/pixel-index/ci/cluster.yaml
+          password=$(openssl rand -hex 16)
+          kubectl -n pixel-index create secret generic pixel-index-database \
+            --from-literal=password="$password" \
+            --from-literal=DATABASE_URL="postgres://pixel_index:$password@postgres:5432/pixel_index"
+          kubectl -n pixel-index create secret generic pixel-index-api \
+            --from-literal=SESSION_SECRET="$(openssl rand -base64 48)" \
+            --from-literal=DISCORD_CLIENT_SECRET=dummy \
+            --from-literal=DISCORD_OAUTH_TOKEN_ENCRYPTION_KEY="$(openssl rand -base64 32)" \
+            --from-literal=BACKUP_API_KEY="$(openssl rand -base64 32)"
+          for namespace in pixel-index ingress outside; do
+            kubectl -n "$namespace" wait pod --all --for=condition=Ready --timeout=2m
+          done
+
+      # Package first and install the package: what self-hosters get, with the
+      # digests and the version written in the way publishing does it.
+      - name: Package the chart with the image digests and install it
+        run: |
+          for component in api renderer web; do
+            digest=$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/$component.json")
+            component=$component digest=$digest yq -i \
+              '.images[strenv(component)] = {"repository": "localhost:5001/pixel-index-" + strenv(component), "digest": strenv(digest)}' \
+              charts/pixel-index/values.yaml
+          done
+          helm package charts/pixel-index --version 0.1.0-ci.1 --app-version "$GITHUB_SHA" -d "$RUNNER_TEMP"
+          helm install pixel-index "$RUNNER_TEMP/pixel-index-0.1.0-ci.1.tgz" -n pixel-index \
+            -f charts/pixel-index/ci/values.yaml --wait --timeout 10m
+          kubectl -n pixel-index get pods,httproutes,networkpolicies
+
+      # The chart sets numeric users; each must be the user its image was built
+      # for, by name. An image that renumbers its user fails here.
+      - name: The containers run as their images' own users
+        run: |
+          user() { kubectl -n pixel-index exec "deploy/pixel-index-$1" -- sh -c 'echo "$(id -un):$(id -gn)"'; }
+          [ "$(user api)" = pixelindex:pixelindex ]
+          [ "$(user renderer)" = pwuser:pwuser ]
+          [ "$(user web)" = nginx:nginx ]
+
+      - name: The API answers and a layout preview renders through it
+        run: |
+          get() { kubectl -n ingress exec probe -- wget -q -T 90 -O- "http://pixel-index-$1.pixel-index$2"; }
+          get api /api/v1/meta | tee "$RUNNER_TEMP/meta.json"
+          [ "$(jq -r .apiCommit "$RUNNER_TEMP/meta.json")" = "$GITHUB_SHA" ]
+          slug=$(get api /api/v1/layouts | jq -er '.layouts[0].slug')
+          get api "/api/v1/layouts/$slug/preview.png" > "$RUNNER_TEMP/preview.png"
+          file "$RUNNER_TEMP/preview.png" | tee "$RUNNER_TEMP/preview.txt"
+          grep -q 'PNG image data' "$RUNNER_TEMP/preview.txt"
+
+      - name: The web frontend serves the configured API address
+        run: |
+          config=$(kubectl -n ingress exec probe -- wget -q -T 10 -O- http://pixel-index-web.pixel-index/config.js)
+          echo "$config"
+          [ "$config" = 'window.__PIXEL_INDEX_CONFIG__ = { apiBaseUrl: "https://api.example.com" };' ]
+
+      - name: The network policies admit the configured peers and nobody else
+        run: |
+          expect() { # open|closed, namespace, pod, url
+            got=$(kubectl -n "$2" exec "$3" -- sh -c '
+              if command -v node >/dev/null; then
+                node -e "fetch(process.argv[1], { signal: AbortSignal.timeout(8000) }).then(() => console.log(\"open\"), () => console.log(\"closed\"))" "$1"
+              elif wget -q -T 8 -O /dev/null "$1" 2>/dev/null; then echo open
+              else echo closed; fi' sh "$4")
+            echo "$2/$3 -> $4: $got"
+            [ "$got" = "$1" ] || { echo "expected $1"; exit 1; }
+          }
+          app=pixel-index
+          for service in api/health web/healthz; do
+            url="http://pixel-index-${service%%/*}.pixel-index/${service#*/}"
+            expect open ingress probe "$url"
+            expect closed outside probe "$url"
+          done
+          renderer=http://$(kubectl -n $app get service pixel-index-renderer -o jsonpath='{.spec.clusterIP}')/health
+          expect open $app deploy/pixel-index-api "$renderer"
+          expect closed $app deploy/pixel-index-web "$renderer"
+          expect closed ingress probe "$renderer"
+          expect closed outside probe "$renderer"
+          # Egress, by address so that blocked DNS alone cannot pass for a
+          # blocked connection. The API reaching the same targets is the control.
+          outside=http://$(kubectl -n outside get pod probe -o jsonpath='{.status.podIP}'):8080/
+          for target in "$outside" https://1.1.1.1/; do
+            expect open $app deploy/pixel-index-api "$target"
+            expect closed $app deploy/pixel-index-renderer "$target"
+          done
+
+      - name: A changed setting restarts only the pods that use it
+        run: |
+          pod() { kubectl -n pixel-index get pod -l "app.kubernetes.io/component=$1" --field-selector=status.phase=Running -o jsonpath='{.items[*].metadata.name}'; }
+          api=$(pod api); renderer=$(pod renderer); web=$(pod web)
+          helm upgrade pixel-index "$RUNNER_TEMP/pixel-index-0.1.0-ci.1.tgz" -n pixel-index \
+            -f charts/pixel-index/ci/values.yaml --set discord.membershipCacheTtlMs=2000000 --wait --timeout 5m
+          kubectl -n pixel-index wait --for=delete "pod/$api" --timeout=2m
+          [ "$(kubectl -n pixel-index exec deploy/pixel-index-api -- printenv DISCORD_MEMBERSHIP_CACHE_TTL_MS)" = 2000000 ]
+          [ "$(pod renderer)" = "$renderer" ]
+          [ "$(pod web)" = "$web" ]
+
+      - name: Show the cluster's state
+        if: failure()
+        run: |
+          kubectl get pods -A -o wide
+          kubectl -n pixel-index describe pods
+          kubectl -n pixel-index get events --sort-by=.lastTimestamp
+          for component in api renderer web; do
+            kubectl -n pixel-index logs "deploy/pixel-index-$component" --tail=100 || true
+          done
+
   renderer:
     name: Renderer integration tests
     runs-on: ubuntu-latest
