@@ -70,9 +70,9 @@ services:
       DISCORD_OAUTH_TOKEN_ENCRYPTION_KEY: "${DISCORD_OAUTH_TOKEN_ENCRYPTION_KEY:-}"
       DISCORD_MEMBERSHIP_CACHE_TTL_MS: "${DISCORD_MEMBERSHIP_CACHE_TTL_MS:-60000}"
       # This compose file has no reverse proxy of its own in front of the
-      # api — see docs/deployment.md once you add one, and flip this to
-      # true so rate limiting keys on the real client, not the proxy.
-      API_TRUST_PROXY: "false"
+      # api — once you add one, set this in .env to the proxy's address range,
+      # so rate limiting keys on the real client. See docs/deployment.md.
+      API_TRUST_PROXY: "${API_TRUST_PROXY:-false}"
     ports:
       - '${API_PORT_HOST:-3000}:3000'
     healthcheck:

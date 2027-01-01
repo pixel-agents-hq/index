@@ -113,7 +113,7 @@ is ever compiled in; see [`docs/ARCHITECTURE.md`](../../docs/ARCHITECTURE.md#wha
 | `LOGIN_CODE_TTL_MS` | | `60000` | Window for the post-`/callback` handoff to the SPA |
 | `API_HOST` | | `::` | Dual-stack — see the healthcheck note below |
 | `API_PORT` | | `3000` | |
-| `API_TRUST_PROXY` | | `true` | Trust `X-Forwarded-For`. Every deployment sits behind a reverse proxy; a self-hoster exposing the API directly must set this `false` |
+| `API_TRUST_PROXY` | | `true` | Whose `X-Forwarded-For` to believe, which decides who a rate limit counts. Behind a proxy, set the proxy's addresses, e.g. `10.42.0.0/16` (comma-separated IPs and CIDR ranges). `true` believes the whole header, which is only safe if the outermost proxy replaces it. `false` ignores it, for an API exposed directly. See [`docs/deployment.md`](../../docs/deployment.md#set-api_trust_proxy-once-you-add-one) |
 | `API_BODY_LIMIT_BYTES` | | `5000000` | Refused at the socket, before parsing |
 | `LOG_LEVEL` | | `info` | Pino level |
 | `RATE_LIMIT_MAX` / `RATE_LIMIT_WINDOW_MS` | | `300` / `60000` | General bucket |

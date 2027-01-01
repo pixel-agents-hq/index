@@ -1,0 +1,81 @@
+{{- $ctx := dict "root" . "component" "renderer" -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "pixel-index.name" $ctx }}
+  labels:
+    {{- include "pixel-index.labels" $ctx | nindent 4 }}
+spec:
+  replicas: 1
+  # The image is large; leave room for a slow first pull.
+  progressDeadlineSeconds: 900
+  selector:
+    matchLabels:
+      {{- include "pixel-index.selector" $ctx | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "pixel-index.selector" $ctx | nindent 8 }}
+    spec:
+      {{- include "pixel-index.pod" $ctx | nindent 6 }}
+      securityContext:
+        runAsNonRoot: true
+        # The Playwright image's "pwuser". CI checks that the numbers still match.
+        runAsUser: 1001
+        runAsGroup: 1001
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: renderer
+          image: {{ include "pixel-index.image" $ctx }}
+          # The root filesystem stays writable: Vite writes next to its own
+          # config, in vendor/pixel-agents/webview-ui, at startup.
+          securityContext:
+            {{- include "pixel-index.containerSecurity" . | nindent 12 }}
+          ports:
+            - { name: http, containerPort: 3000 }
+          # It listens once Vite and the browser are up: up to 5 minutes.
+          startupProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 5
+            failureThreshold: 60
+          # /ready rather than /health: it reports whether the browser is alive,
+          # and the service never relaunches one that died.
+          livenessProbe:
+            httpGet: { path: /ready, port: http }
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          readinessProbe:
+            httpGet: { path: /ready, port: http }
+            periodSeconds: 5
+            timeoutSeconds: 5
+          resources:
+            {{- toYaml .Values.renderer.resources | nindent 12 }}
+          volumeMounts:
+            - { name: cache, mountPath: /var/cache/pixel-index-renderer }
+      volumes:
+        - name: cache
+          emptyDir: { sizeLimit: 1Gi }
+---
+{{ include "pixel-index.service" $ctx }}
+---
+# It runs a browser on user-supplied input.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "pixel-index.name" $ctx }}
+  labels:
+    {{- include "pixel-index.labels" $ctx | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "pixel-index.selector" $ctx | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "pixel-index.selector" (dict "root" . "component" "api") | nindent 14 }}
+      ports:
+        - { protocol: TCP, port: http }
+  egress: []

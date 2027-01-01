@@ -1,0 +1,12 @@
+apiVersion: v2
+name: pixel-index
+description: A self-hosted Pixel Index - the API, the preview renderer and the web frontend. Bring your own Postgres.
+type: application
+# The preStop `sleep` action.
+kubeVersion: '>=1.30.0-0'
+# Both are placeholders: `helm package --version … --app-version …` sets them.
+version: 0.1.0
+appVersion: development
+home: https://github.com/pixel-agents-hq/index
+sources:
+  - https://github.com/pixel-agents-hq/index

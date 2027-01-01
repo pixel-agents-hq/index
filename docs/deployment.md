@@ -6,7 +6,8 @@ frontend, all talking to each other over the compose network. That's deliberatel
 as this repository's own config goes. Putting a real domain and TLS in front of it is a
 separate step, covered here, because there's no one right way to do it — pick the
 reverse proxy you already run, or none at all if `localhost`/a private network is enough
-for your case. See [`ARCHITECTURE.md`](ARCHITECTURE.md) for *why* there are two origins
+for your case. Running Kubernetes instead? Use the Helm chart, see
+[Kubernetes](#kubernetes). See [`ARCHITECTURE.md`](ARCHITECTURE.md) for *why* there are two origins
 to proxy in the first place — this doc only covers the *how*.
 
 Start with **[Environment variables](#environment-variables)** below: it is the
@@ -363,7 +364,7 @@ than one restart per missing value.
 | `BACKUP_API_KEY` | No | `openssl rand -base64 32` | **API-only secret** (#63). Static shared secret `backup.yml` sends as `X-Backup-Api-Key` on `GET /api/v1/admin/backup`. Rejected below 32 characters. Unset means that route is admin-session-only — see "`BACKUP_API_KEY`" above. |
 | `VITE_API_BASE_URL` | **Yes** | `https://api.example.com` | Where the browser reaches the API, no trailing slash. Compose passes it to the `web` container as `API_BASE_URL`, read at startup: `docker compose up -d web` after a change, no rebuild. See "The `web` container" below. |
 | `API_COMMIT` | No | `$(git rev-parse HEAD)` | **Build-time**, baked into the `api` image by `services/api/Dockerfile`. Unset means `GET /` and `GET /api/v1/meta` report `commit: null` — see below. |
-| `API_TRUST_PROXY` | No (`true` by default in the app) | `true` | Compose ships `false`. Flip it to `true` the moment a reverse proxy is in front — see above. |
+| `API_TRUST_PROXY` | No (`true` by default in the app) | `172.18.0.0/16` | Compose defaults to `false`. Set it to your reverse proxy's addresses the moment one is in front — see [below](#set-api_trust_proxy-once-you-add-one). |
 | `WEB_PORT` / `API_PORT_HOST` | No | `8080` / `3000` | Host ports. |
 
 Tuning knobs with working defaults you can usually ignore: `API_HOST`, `API_PORT`,
@@ -610,7 +611,7 @@ DISCORD_INVITE_URL=https://discord.gg/...
 DISCORD_OAUTH_TOKEN_ENCRYPTION_KEY=$(openssl rand -base64 32)
 DISCORD_MEMBERSHIP_CACHE_TTL_MS=60000
 VITE_API_BASE_URL=https://api.example.com
-API_TRUST_PROXY=true                  # once a reverse proxy is in front
+API_TRUST_PROXY=172.18.0.0/16         # your reverse proxy's addresses, once there is one
 # Only if you want Vercel PR previews to work with credentials:
 PUBLIC_WEB_ORIGIN_PATTERNS=https://my-project-*-my-team.vercel.app
 ```
@@ -680,12 +681,27 @@ Whatever domains you put in front of `web` and `api`, update `.env`'s
 trailing slash), set `VITE_API_BASE_URL` to the API's, and recreate the containers
 (`docker compose up -d`) — all three are read when a container starts, not per request.
 
-### Set `API_TRUST_PROXY=true` once you add one
+### Set `API_TRUST_PROXY` once you add one
 
-`docker-compose.yml` ships `API_TRUST_PROXY=false` because, with no proxy in front, the
-API only ever sees the real client IP directly. The moment you put a reverse proxy in
-front of it, flip this to `true` in `.env` — otherwise rate limiting keys on the proxy's
-IP, and every client behind it shares one bucket.
+Rate limits count requests per client address. Behind a reverse proxy the API sees only
+the proxy's address, so it has to read the client's from `X-Forwarded-For`.
+`API_TRUST_PROXY` says whose word it takes for that:
+
+| Value | The client is | Use it when |
+|---|---|---|
+| `false` (Compose's default) | Whoever connects | There is no proxy. With one, all its clients share a bucket. |
+| `172.18.0.0/16`, or several, comma-separated | The last address in the header that is not in these ranges | **There is a proxy.** List the addresses of every proxy between the client and the API, as IPs or CIDR ranges. |
+| `true` (the API's own default) | The first address in the header | The outermost proxy **replaces** the header. |
+
+`true` is easy to get wrong. Anyone can send an `X-Forwarded-For` of their own, and many
+proxies append to it, so the first address is whatever the client wrote. A client that
+writes a new one each time is never rate limited. With ranges, a forged address does no
+harm: the API reads from the end, where your proxy put what it saw.
+
+Use the addresses the API sees connections *from*. For a proxy in a container, or on the
+host in front of a published port, that is normally the compose network's subnet:
+`docker network inspect <project>_default`. Keep everyone else from reaching the API
+around the proxy: anyone connecting from inside the range is believed.
 
 ### `localhost` inside a container resolves to IPv6 first
 
@@ -762,9 +778,11 @@ server {
     location / {
         proxy_pass http://127.0.0.1:3000;
         proxy_set_header Host $host;
-        # Required once API_TRUST_PROXY=true (see above) — without this the
-        # API's rate limiter keys on nginx's own IP for every client.
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        # Who the API's rate limiter counts, see API_TRUST_PROXY above.
+        # $remote_addr replaces what the client sent. The common
+        # $proxy_add_x_forwarded_for appends to it, which lets clients evade
+        # the limits if API_TRUST_PROXY is true.
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto $scheme;
     }
 }
@@ -773,6 +791,93 @@ server {
 Assumes nginx runs on the host (not in the compose network) talking to the ports
 `WEB_PORT`/`API_PORT_HOST` expose — adjust `proxy_pass` to the container's compose
 network address if you run nginx as its own service instead.
+
+## Kubernetes
+
+The Helm chart in [`charts/pixel-index`](../charts/pixel-index/values.yaml) runs the API,
+the renderer and the web frontend, and works in a namespace that enforces the
+`restricted` Pod Security Standard. It contains no Postgres, so no upgrade or uninstall can
+touch your data: bring your own, as `DATABASE_URL`.
+
+**1. Create the secrets.** The chart refers to existing Secrets by name and never creates
+one. By default it reads the keys used here; each can be renamed with `secrets.*.key`.
+
+```bash
+kubectl create namespace pixel-index
+kubectl -n pixel-index create secret generic pixel-index \
+  --from-literal=DATABASE_URL='postgres://user:password@host:5432/pixel_index' \
+  --from-literal=DISCORD_CLIENT_SECRET='…' \
+  --from-literal=SESSION_SECRET="$(openssl rand -base64 48)"
+```
+
+**2. Write `my-values.yaml`.** These are the required values, plus the optional routes:
+
+```yaml
+publicApiOrigin: https://api.example.com
+publicWebOrigins: [https://gallery.example.com]
+secrets:
+  databaseUrl: { name: pixel-index }
+  sessionSecret: { name: pixel-index }
+  discordClientSecret: { name: pixel-index }
+discord:
+  clientId: '1234567890123456789'
+# Without httpRoute, point your own Ingress at the Services <release>-api and
+# <release>-web, both on port 80.
+api:
+  trustProxy: 10.42.0.0/16 # where your ingress controller connects from
+httpRoute:
+  enabled: true
+  parentRefs: [{ name: my-gateway, namespace: gateway }]
+  webHostname: gallery.example.com
+```
+
+The remaining settings from [the table above](#c-the-self-hosted-backend--env) are under
+`discord`, `publicWebOriginPatterns`, `api.trustProxy` and `secrets`, explained in
+[`values.yaml`](../charts/pixel-index/values.yaml). Quote Discord ids: YAML reads a bare
+one as a number, and the chart rejects it.
+
+**3. Install.** Images are referenced by digest only. A packaged chart has the digests
+written in. This repository's own copy does not, so to install from a checkout, build and
+push the three images, then set each `images.<component>.repository` and `.digest`.
+
+```bash
+helm upgrade --install pixel-index ./charts/pixel-index -n pixel-index -f my-values.yaml
+```
+
+Worth knowing:
+
+- **Changing a value restarts the pods that use it. Changing a Secret does not:** run
+  `kubectl -n pixel-index rollout restart deployment/pixel-index-api`.
+- **The API migrates the database each time it starts.** An upgrade starts the new pod before
+  stopping the old one, so a resource quota needs room for a second copy of each pod.
+  Until then the old pod keeps serving against the new schema, so a destructive migration
+  needs two releases: one that stops using the column or table, then one that drops it.
+  Migrations only go forward: a rollback brings back the old images, not the old schema.
+- **Rate limits count the client address your proxy reports.** Set `api.trustProxy` to the
+  addresses your ingress controller connects from, usually the cluster's pod range. The
+  default, `true`, is only safe if the outermost proxy replaces `X-Forwarded-For`: see
+  [`API_TRUST_PROXY`](#set-api_trust_proxy-once-you-add-one).
+- **The renderer accepts traffic only from the API and has no egress.** This is a
+  `NetworkPolicy`, so it needs a network plugin that enforces them.
+- **If your namespace denies ingress by default,** list your ingress controller in
+  `ingressFrom`. That admits it to the API and the web frontend, and nothing else.
+- **`web.enabled: false`** leaves the frontend out, for a gallery hosted on GitHub Pages or
+  Vercel.
+
+### Packaging the chart
+
+These are the only values that change per release:
+
+| Where | Value |
+|---|---|
+| `values.yaml`: `images.{api,renderer,web}.digest` | `sha256:…` of each pushed image |
+| `helm package --version` | The chart version |
+| `helm package --app-version` | The commit the images were built from |
+
+```bash
+DIGEST=sha256:… yq -i '.images.api.digest = strenv(DIGEST)' charts/pixel-index/values.yaml
+helm package charts/pixel-index --version 0.1.0-example.1 --app-version "$(git rev-parse HEAD)"
+```
 
 ## No reverse proxy at all
 

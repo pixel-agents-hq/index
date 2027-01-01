@@ -1,0 +1,105 @@
+{{- $ctx := dict "root" . "component" "api" -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "pixel-index.name" $ctx }}
+  labels:
+    {{- include "pixel-index.labels" $ctx | nindent 4 }}
+spec:
+  replicas: 1
+  # Longer than the startup probe allows, so a slow migration is not reported as
+  # a failed rollout while it is still running.
+  progressDeadlineSeconds: 900
+  selector:
+    matchLabels:
+      {{- include "pixel-index.selector" $ctx | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "pixel-index.selector" $ctx | nindent 8 }}
+    spec:
+      {{- include "pixel-index.pod" $ctx | nindent 6 }}
+      securityContext:
+        runAsNonRoot: true
+        # The image's "pixelindex" user. CI checks that the numbers still match.
+        runAsUser: 100
+        runAsGroup: 101
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: api
+          image: {{ include "pixel-index.image" $ctx }}
+          securityContext:
+            {{- include "pixel-index.containerSecurity" . | nindent 12 }}
+            readOnlyRootFilesystem: true
+          ports:
+            - { name: http, containerPort: 3000 }
+          env:
+            - name: RENDERER_URL
+              value: http://{{ include "pixel-index.name" (dict "root" . "component" "renderer") }}
+            - name: PUBLIC_API_ORIGIN
+              value: {{ .Values.publicApiOrigin | quote }}
+            - name: PUBLIC_WEB_ORIGIN
+              value: {{ join "," .Values.publicWebOrigins | quote }}
+            {{- with .Values.publicWebOriginPatterns }}
+            - name: PUBLIC_WEB_ORIGIN_PATTERNS
+              value: {{ join "," . | quote }}
+            {{- end }}
+            - name: API_TRUST_PROXY
+              value: {{ .Values.api.trustProxy | quote }}
+            {{- with .Values.discord }}
+            - name: DISCORD_CLIENT_ID
+              value: {{ .clientId | quote }}
+            {{- with .adminIds }}
+            - name: DISCORD_ADMIN_IDS
+              value: {{ join "," . | quote }}
+            {{- end }}
+            {{- with .guildId }}
+            - name: DISCORD_GUILD_ID
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .inviteUrl }}
+            - name: DISCORD_INVITE_URL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .moderatorRoleIds }}
+            - name: DISCORD_MODERATOR_ROLE_IDS
+              value: {{ join "," . | quote }}
+            {{- end }}
+            - name: DISCORD_MEMBERSHIP_CACHE_TTL_MS
+              value: {{ .membershipCacheTtlMs | int64 | quote }}
+            {{- end }}
+            {{- $secrets := .Values.secrets }}
+            {{- range $variable, $secret := dict
+                  "DATABASE_URL" $secrets.databaseUrl
+                  "SESSION_SECRET" $secrets.sessionSecret
+                  "DISCORD_CLIENT_SECRET" $secrets.discordClientSecret
+                  "DISCORD_OAUTH_TOKEN_ENCRYPTION_KEY" $secrets.discordOauthTokenEncryptionKey
+                  "BACKUP_API_KEY" $secrets.backupApiKey }}
+            {{- if $secret.name }}
+            - name: {{ $variable }}
+              valueFrom:
+                secretKeyRef: { name: {{ $secret.name | quote }}, key: {{ $secret.key | quote }} }
+            {{- end }}
+            {{- end }}
+          # The entrypoint migrates, seeds and syncs the built-in assets before
+          # it listens: up to 10 minutes.
+          startupProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 5
+            failureThreshold: 120
+          livenessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          readinessProbe:
+            httpGet: { path: /ready, port: http }
+            periodSeconds: 5
+            timeoutSeconds: 5
+          lifecycle:
+            # Keep serving while the pod is being taken out of load balancing.
+            preStop: { sleep: { seconds: 5 } }
+          resources:
+            {{- toYaml .Values.api.resources | nindent 12 }}
+---
+{{ include "pixel-index.service" $ctx }}

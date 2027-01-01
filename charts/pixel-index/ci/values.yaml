@@ -1,0 +1,25 @@
+# Example values, used by CI to lint, render and install the chart. Every feature
+# is on. The image digests are not here: CI writes them into the chart first, as
+# a published chart has them.
+publicApiOrigin: https://api.example.com
+publicWebOrigins: [https://gallery.example.com, https://pages.example.com]
+publicWebOriginPatterns: ['https://my-project-*-my-team.vercel.app']
+secrets:
+  databaseUrl: { name: pixel-index-database }
+  sessionSecret: { name: pixel-index-api }
+  discordClientSecret: { name: pixel-index-api }
+  discordOauthTokenEncryptionKey: { name: pixel-index-api }
+  backupApiKey: { name: pixel-index-api }
+discord:
+  clientId: '123456789012345678'
+  adminIds: ['123456789012345678']
+  guildId: '123456789012345678'
+  inviteUrl: https://discord.gg/example
+api:
+  trustProxy: 10.244.0.0/16 # kind's pod range
+httpRoute:
+  enabled: true
+  parentRefs: [{ name: gateway, namespace: ingress }]
+  webHostname: gallery.example.com
+ingressFrom:
+  - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: ingress } }

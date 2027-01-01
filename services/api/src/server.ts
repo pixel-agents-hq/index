@@ -78,7 +78,8 @@ export async function buildServer({ config, pool, db }: BuildServerDeps): Promis
   const app = Fastify({
     bodyLimit: config.bodyLimitBytes,
     // The reverse proxy (Traefik, Cloudflare Tunnel) sets X-Forwarded-For.
-    // Without this, every client shares the proxy's IP and one bucket.
+    // Without this, every client shares the proxy's IP and one bucket; trusting
+    // too much lets a client pick its own. See ApiConfig.trustProxy.
     trustProxy: config.trustProxy,
     logger: { level: config.logLevel },
     ajv: AJV_OPTIONS,

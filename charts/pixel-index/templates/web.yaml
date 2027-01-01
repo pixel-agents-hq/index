@@ -1,0 +1,57 @@
+{{- if .Values.web.enabled -}}
+{{- $ctx := dict "root" . "component" "web" -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "pixel-index.name" $ctx }}
+  labels:
+    {{- include "pixel-index.labels" $ctx | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "pixel-index.selector" $ctx | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "pixel-index.selector" $ctx | nindent 8 }}
+    spec:
+      {{- include "pixel-index.pod" $ctx | nindent 6 }}
+      securityContext:
+        runAsNonRoot: true
+        # The image's "nginx" user.
+        runAsUser: 101
+        runAsGroup: 101
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: web
+          image: {{ include "pixel-index.image" $ctx }}
+          securityContext:
+            {{- include "pixel-index.containerSecurity" . | nindent 12 }}
+            readOnlyRootFilesystem: true
+          ports:
+            - { name: http, containerPort: 8080 }
+          env:
+            - name: API_BASE_URL
+              value: {{ .Values.publicApiOrigin | quote }}
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          readinessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 5
+          lifecycle:
+            # Keep serving while the pod is being taken out of load balancing.
+            preStop: { sleep: { seconds: 5 } }
+          resources:
+            {{- toYaml .Values.web.resources | nindent 12 }}
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: tmp
+          emptyDir: { sizeLimit: 64Mi }
+---
+{{ include "pixel-index.service" $ctx }}
+{{- end }}
