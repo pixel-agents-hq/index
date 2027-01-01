@@ -32,7 +32,7 @@ import {
   listSoundtracksResponseSchema,
   soundtrackParamsSchema,
 } from './schemas.js';
-import { parseSongCode } from './songCode.js';
+import { parseSongCode, type SongCode } from './songCode.js';
 
 const SCHEMA_VERSION = 1;
 const SORT = 'newest' as const;
@@ -76,6 +76,22 @@ async function requireAuthenticatedUser(db: AnyDatabase, request: FastifyRequest
   const user = await getUserById(db, auth.id);
   if (!user) throw ApiError.unauthorized();
   return user;
+}
+
+/** What a published soundtrack stores, canonicalised. Shared with the backup import (`backup/importAssets.ts`). */
+export function validateSoundtrack(code: string, rawTitle: string | null | undefined): SongCode & { title: string | null } {
+  const parsed = parseSongCode(code);
+  if (!parsed) {
+    throw ApiError.validation(
+      [{ code: 'meta.schema', path: '/code', message: 'Not a song code the office radio can play (e.g. TOWN-5-8F3A21C0).' }],
+      'Invalid soundtrack.',
+    );
+  }
+  const title = rawTitle?.trim() || null;
+  if (title && title.length > MAX_TITLE_LENGTH) {
+    throw ApiError.badRequest(`title must be at most ${MAX_TITLE_LENGTH} characters.`);
+  }
+  return { ...parsed, title };
 }
 
 export interface SoundtrackRoutesDeps {
@@ -149,17 +165,7 @@ export function registerSoundtrackRoutes(app: FastifyInstance, { config, db }: S
     { ...writeRateLimitConfig(config), schema: { body: createSoundtrackBodySchema } },
     async (request, reply) => {
       const user = await requireSubmissionCapability(db, config, request);
-      const parsed = parseSongCode(request.body.code);
-      if (!parsed) {
-        throw ApiError.validation(
-          [{ code: 'meta.schema', path: '/code', message: 'Not a song code the office radio can play (e.g. TOWN-5-8F3A21C0).' }],
-          'Invalid soundtrack.',
-        );
-      }
-      const title = request.body.title?.trim() || null;
-      if (title && title.length > MAX_TITLE_LENGTH) {
-        throw ApiError.badRequest(`title must be at most ${MAX_TITLE_LENGTH} characters.`);
-      }
+      const { code, mood, title } = validateSoundtrack(request.body.code, request.body.title);
 
       let created: schema.Soundtrack;
       try {
@@ -167,7 +173,7 @@ export function registerSoundtrackRoutes(app: FastifyInstance, { config, db }: S
           const row = one(
             await tx
               .insert(schema.soundtracks)
-              .values({ code: parsed.code, mood: parsed.mood, title, authorUserId: user.id })
+              .values({ code, mood, title, authorUserId: user.id })
               .returning(),
           );
           await recordModerationAction(tx, {
@@ -182,7 +188,7 @@ export function registerSoundtrackRoutes(app: FastifyInstance, { config, db }: S
         });
       } catch (error) {
         if (isUniqueViolation(error, 'soundtracks_author_code_key')) {
-          throw ApiError.conflict(`You have already published ${parsed.code}.`);
+          throw ApiError.conflict(`You have already published ${code}.`);
         }
         throw error;
       }

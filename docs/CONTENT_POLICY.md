@@ -23,7 +23,8 @@ themselves. An owner can also delete their own layout outright, permanently — 
 Enforcement below for what that means and who else can do it.
 
 Hidden is not private. A backup of every layout, hidden ones included, still exists —
-see [issue #63](https://github.com/pixel-agents-hq/index/issues/63). Repeatedly
+see [issue #63](https://github.com/pixel-agents-hq/index/issues/63). It also has every custom
+asset, with its files exactly as they were uploaded. Repeatedly
 un-hiding content a moderator hid for cause, or resubmitting content a moderator
 deleted, is treated as bad faith and can lead to a block under Enforcement below, same
 as any other repeat violation.

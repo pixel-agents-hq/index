@@ -164,9 +164,10 @@ export interface ApiConfig {
   /**
    * The one route whose body is deliberately allowed to exceed
    * `bodyLimitBytes` (#63): `POST /api/v1/admin/backup/import` accepts a zip
-   * of potentially hundreds of layouts, not one. Enforced as that route's own
-   * `bodyLimit` override rather than raising the global limit — every other
-   * route stays bounded by the smaller default.
+   * of everything users published (layouts, custom assets, soundtracks), not
+   * one layout. Enforced as that route's own `bodyLimit` override rather than
+   * raising the global limit — every other route stays bounded by the smaller
+   * default.
    */
   maxImportBytes: number;
   /**

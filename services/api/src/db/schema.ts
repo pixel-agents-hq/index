@@ -148,7 +148,9 @@ export const auditAction = pgEnum('audit_action', [
    * `POST /api/v1/admin/backup/import`. Distinguishable from `layout.create` /
    * `layout.replace` because a bulk restore is a different kind of event to
    * audit than an individual owner's submission or edit, even when the
-   * resulting row looks the same.
+   * resulting row looks the same. Restored assets and soundtracks (#151) use
+   * it too, told apart by `targetType`: an enum value of their own would need
+   * a migration.
    */
   'layout.import',
   'report.create',

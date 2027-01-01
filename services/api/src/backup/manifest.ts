@@ -11,10 +11,22 @@
  * which is exactly the case a manifest earns its keep for.
  */
 
-export const BACKUP_SCHEMA_VERSION = 1;
+/**
+ * - 1: layouts only, `<slug>/{layout.json,meta.json}`.
+ * - 2 (#151): also `_assets/<assetId>/{upload.zip|upload.json,meta.json}` and
+ *   `_soundtracks/<id>.json`. A slug cannot start with `_`, so neither can
+ *   clash with a layout, and an API that only knows version 1 skips them.
+ *
+ * The import accepts every version up to this one.
+ */
+export const BACKUP_SCHEMA_VERSION = 2;
 
 export interface BackupManifest {
   schemaVersion: number;
   generatedAt: string;
+  /** Layouts only, as in version 1. */
   count: number;
+  /** Custom assets. Absent in version 1, like `soundtracks`. */
+  assets?: number;
+  soundtracks?: number;
 }

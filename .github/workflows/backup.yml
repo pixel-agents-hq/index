@@ -1,11 +1,12 @@
 name: Backup
 
-# #63: a private, admin-only backup of every public and hidden layout —
+# #63, #151: an admin-only backup of everything users published: every public
+# and hidden layout, custom asset and soundtrack —
 # distinct from GET /api/v1/export/layouts.ndjson (export.ts), which is
 # public, unauthenticated and public-visibility-only by design. Nothing here
-# is sent anywhere public: the zip is only ever the layouts themselves
-# (mirroring seed/'s own <slug>/{layout.json,meta.json} shape), and it is
-# uploaded as a workflow artifact, not published or committed.
+# is published or committed: the zip is uploaded as a workflow artifact. In a
+# public repository any signed-in GitHub user can download one, which is why
+# export.ts puts no more about an author into it than the site shows.
 #
 # Authenticates with BACKUP_API_KEY, a static, non-rotating shared secret
 # checked against the API's own config.backupApiKey (services/api/src/
@@ -99,9 +100,30 @@ jobs:
           path: backup.zip
           # GitHub's own maximum — a longer value is rejected, and this repo
           # sets no shorter organization/repository default. The issue's own
-          # rule: no sensitive information is sent, only a backup of the
-          # layouts — BACKUP_API_KEY itself is never written to this artifact.
+          # rule: no sensitive information is sent, only a backup of what
+          # users published — BACKUP_API_KEY itself is never written to this artifact.
           retention-days: 90
+
+      # A backup that lacks a whole kind of data looks exactly like a complete
+      # one from the outside (#151), so say what is in it. After the
+      # upload, so that a problem here never costs the backup itself.
+      - name: Count what was saved
+        run: |
+          set -euo pipefail
+          manifest="$(unzip -p backup.zip manifest.json)"
+          count() { jq -r --arg kind "$1" '.[$kind] // "not included"' <<<"$manifest"; }
+          {
+            echo "### Saved"
+            echo "- Layouts: $(count count)"
+            echo "- Custom assets: $(count assets)"
+            echo "- Soundtracks: $(count soundtracks)"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          if ! jq -e 'has("assets") and has("soundtracks")' <<<"$manifest" >/dev/null; then
+            echo "::warning::This backup has layouts only. The API at $API_BASE_URL is too old to include custom assets and soundtracks: update it." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ "$(stat -c%s backup.zip)" -gt 50000000 ]; then
+            echo "::warning::This backup is larger than 50 MB, the import's default limit. Raise MAX_IMPORT_BYTES on the API before restoring it." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Summarise
         if: always()

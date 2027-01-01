@@ -1,6 +1,8 @@
 /**
  * `GET /api/v1/admin/backup` — a zip of every non-deleted layout, mirroring
- * `seed/`'s own `<slug>/{layout.json,meta.json}` shape (#63).
+ * `seed/`'s own `<slug>/{layout.json,meta.json}` shape (#63), and every
+ * non-deleted custom asset and soundtrack (#151). manifest.ts has the format.
+ * Built-in assets are left out: the API recreates them at boot.
  *
  * Deliberately NOT the same route as `GET /api/v1/export/layouts.ndjson`
  * (export.ts): that one is public, unauthenticated, and public-visibility-
@@ -27,29 +29,43 @@
  * leaked key can read a backup but can never moderate, delete, or overwrite
  * a single layout.
  *
+ * **What may go in.** The scheduled workflow stores this zip as an artifact of
+ * a public repository. Authors are therefore credited with the name and
+ * Discord id the site shows, and nothing else about them is included. The one
+ * thing the site does not show, besides hidden layouts, is an upload's
+ * original file: `/assets/:assetId/download` rebuilds it, so stray files or
+ * PNG metadata in the original are visible only here.
+ *
  * Buffered, not streamed: JSZip has to hold the whole archive to produce a
  * single `generateAsync()` result, and at today's scale (an admin-only route,
  * not the public index) that is a fine trade for the simplicity of "one zip,
  * one response". If the index grows large enough for this to matter, the fix
  * is a streaming zip writer piped straight to the response — worth doing
- * later, not worth the complexity now. The one thing this already does NOT
- * do is hold the whole *database result set* in memory at once: rows are
- * paged in from `streamBackupLayouts` and each page's authors/tags are
+ * later, not worth the complexity now. Uploads are stored in the zip as they
+ * are, already compressed, so the cost is about twice the size of the finished
+ * zip for a moment: fine up to roughly 100 MB in a 512 MiB container, which is
+ * beyond what the import accepts by default (`MAX_IMPORT_BYTES`). The one
+ * thing this already does NOT do is hold a whole *database result set* in
+ * memory at once: rows are paged in and each page's authors/tags are
  * batch-fetched together, the same shape `export.ts` uses for the public feed.
  */
 
 import type { LayoutMeta } from '@pixel-index/layout-core';
+import { and, asc, eq, gt, isNull } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
 import JSZip from 'jszip';
 
+import { looksLikeProfile } from '../assets/decodeProfile.js';
+import { assetAuthor } from '../assets/serialize.js';
 import { requireCapability } from '../auth/capability.js';
 import { constantTimeEqual } from '../auth/tokens.js';
 import type { ApiConfig } from '../config.js';
 import type { AnyDatabase } from '../db/client.js';
-import type * as schema from '../db/schema.js';
+import * as schema from '../db/schema.js';
 import { ApiError } from '../errors.js';
 import { authorsForLayouts, streamBackupLayouts, tagsForLayouts } from '../layouts/query.js';
 import { publicAuthor } from '../layouts/serialize.js';
+import type { AssetBackupMeta, SoundtrackBackup } from './importAssets.js';
 import { BACKUP_SCHEMA_VERSION, type BackupManifest } from './manifest.js';
 
 /**
@@ -67,6 +83,8 @@ export interface BackupExportRoutesDeps {
 
 /** How many rows are paged in — and how many authors/tags are batch-fetched — at a time. */
 const BATCH_SIZE = 200;
+/** Uploads are up to `MAX_ASSET_ZIP_BYTES` each, and arrive from Postgres as hex text. */
+const ASSET_BATCH_SIZE = 10;
 
 /** One layout row → the `meta.json` this backup ships beside its `layout.json`. */
 function toBackupMeta(layout: schema.Layout, author: schema.User | null, tags: string[]): LayoutMeta {
@@ -87,8 +105,7 @@ function toBackupMeta(layout: schema.Layout, author: schema.User | null, tags: s
   };
 }
 
-async function buildBackupZip(db: AnyDatabase): Promise<{ zip: JSZip; count: number }> {
-  const zip = new JSZip();
+async function addLayouts(zip: JSZip, db: AnyDatabase): Promise<number> {
   let batch: schema.Layout[] = [];
   let count = 0;
 
@@ -124,7 +141,93 @@ async function buildBackupZip(db: AnyDatabase): Promise<{ zip: JSZip; count: num
   }
   await flush();
 
-  return { zip, count };
+  return count;
+}
+
+/** Who made it, as the site credits them, and when. */
+function credit(row: { authorUserId: string; createdAt: Date }, authors: Map<string, schema.User>) {
+  const author = assetAuthor(authors.get(row.authorUserId) ?? null);
+  return {
+    author: author.displayName,
+    // Only system users lack one, and they publish neither assets nor soundtracks.
+    authorDiscordId: author.discordId ?? '',
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
+/** Runs `add` over a whole table in id order, a page at a time; returns how many rows there were. */
+async function forEachPage<Row extends { id: string; authorUserId: string }>(
+  db: AnyDatabase,
+  pageSize: number,
+  fetchPage: (after: string | undefined) => Promise<Row[]>,
+  add: (row: Row, authors: Map<string, schema.User>) => void,
+): Promise<number> {
+  let count = 0;
+  let after: string | undefined;
+  for (;;) {
+    const page = await fetchPage(after);
+    const authors = await authorsForLayouts(db, page.map((row) => row.authorUserId));
+    for (const row of page) add(row, authors);
+    count += page.length;
+    after = page.at(-1)?.id;
+    if (page.length < pageSize) return count;
+  }
+}
+
+function addAssets(zip: JSZip, db: AnyDatabase): Promise<number> {
+  const { customAssets } = schema;
+  return forEachPage(
+    db,
+    ASSET_BATCH_SIZE,
+    (after) =>
+      db
+        // Never `manifest` or `sprites`: the import decodes them from the upload again.
+        .select({
+          id: customAssets.id,
+          assetId: customAssets.assetId,
+          name: customAssets.name,
+          rawZip: customAssets.rawZip,
+          authorUserId: customAssets.authorUserId,
+          createdAt: customAssets.createdAt,
+        })
+        .from(customAssets)
+        .where(
+          and(
+            eq(customAssets.source, 'custom'),
+            isNull(customAssets.deletedAt),
+            after ? gt(customAssets.id, after) : undefined,
+          ),
+        )
+        .orderBy(asc(customAssets.id))
+        .limit(ASSET_BATCH_SIZE),
+    (row, authors) => {
+      const meta: AssetBackupMeta = { name: row.name, ...credit(row, authors) };
+      // A view, not a copy. The driver types this as a Buffer, but PGlite's is a plain Uint8Array.
+      const bytes = Buffer.from(row.rawZip.buffer, row.rawZip.byteOffset, row.rawZip.byteLength);
+      const upload = looksLikeProfile(bytes) ? 'upload.json' : 'upload.zip';
+      zip.file(`_assets/${row.assetId}/${upload}`, bytes, { compression: 'STORE' });
+      zip.file(`_assets/${row.assetId}/meta.json`, JSON.stringify(meta, null, 2));
+    },
+  );
+}
+
+function addSoundtracks(zip: JSZip, db: AnyDatabase): Promise<number> {
+  const { soundtracks } = schema;
+  return forEachPage(
+    db,
+    BATCH_SIZE,
+    (after) =>
+      db
+        .select()
+        .from(soundtracks)
+        .where(and(isNull(soundtracks.deletedAt), after ? gt(soundtracks.id, after) : undefined))
+        .orderBy(asc(soundtracks.id))
+        .limit(BATCH_SIZE),
+    (row, authors) => {
+      const entry: SoundtrackBackup = { id: row.id, code: row.code, title: row.title, ...credit(row, authors) };
+      zip.file(`_soundtracks/${row.id}.json`, JSON.stringify(entry, null, 2));
+    },
+  );
 }
 
 export function registerBackupExportRoutes(app: FastifyInstance, { config, db }: BackupExportRoutesDeps): void {
@@ -132,14 +235,16 @@ export function registerBackupExportRoutes(app: FastifyInstance, { config, db }:
     '/api/v1/admin/backup',
     {
       schema: {
-        summary: 'A zip backup of every public and hidden layout, mirroring seed/\'s folder shape.',
+        summary: 'A zip backup of every public and hidden layout, custom asset and soundtrack.',
         description:
           'Admin only — or an X-Backup-Api-Key header carrying the static shared secret the ' +
           'scheduled backup workflow uses. manifest.json at the root, then ' +
-          '<slug>/{layout.json,meta.json} per layout — the same shape seed/ uses, so this can be ' +
+          '<slug>/{layout.json,meta.json} per layout — the same shape seed/ uses — ' +
+          '_assets/<assetId>/{upload.zip|upload.json,meta.json} per custom asset and ' +
+          '_soundtracks/<id>.json per soundtrack, so this can be ' +
           'mass-imported with POST /api/v1/admin/backup/import (which does NOT accept the shared ' +
-          'secret; that route is admin-session only). deleted layouts are excluded: there is ' +
-          'nothing to back up for a layout that is gone for good.',
+          'secret; that route is admin-session only). Anything deleted is excluded: there is ' +
+          'nothing to back up for something that is gone for good. So are built-in assets.',
         tags: ['admin'],
       },
       // Its own bucket, not the general one: like the public NDJSON export,
@@ -172,11 +277,13 @@ export function registerBackupExportRoutes(app: FastifyInstance, { config, db }:
         await requireCapability(db, config, request, 'admin');
       }
 
-      const { zip, count } = await buildBackupZip(db);
+      const zip = new JSZip();
       const manifest: BackupManifest = {
         schemaVersion: BACKUP_SCHEMA_VERSION,
         generatedAt: new Date().toISOString(),
-        count,
+        count: await addLayouts(zip, db),
+        assets: await addAssets(zip, db),
+        soundtracks: await addSoundtracks(zip, db),
       };
       zip.file('manifest.json', JSON.stringify(manifest, null, 2));
 

@@ -177,7 +177,8 @@ the build-time static bundle.)*
   default for an untrusted upload — this repo's copy rejects it.
 - `custom_assets` is one polymorphic table (`assetKind: furniture | character | pet`,
   #105), manifest + decoded sprite JSON stored as `jsonb`, the original zip kept
-  verbatim in `raw_zip` for provenance/future re-decode.
+  verbatim in `raw_zip` for provenance/future re-decode, and for the admin backup, whose
+  import decodes it again (`backup/importAssets.ts`).
 - Collision handling implements decision #7 exactly: `firstFreeId()` in `zip.ts`,
   checked against both `knownFurnitureIds()` (the pinned built-in catalog, from
   `@pixel-index/layout-core`) and existing custom assets.
