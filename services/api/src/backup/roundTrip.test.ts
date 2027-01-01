@@ -3,10 +3,13 @@
  * the real routes, from one database into another.
  */
 
+import { crc32 } from 'node:zlib';
+
 import { bundledLayoutRevision } from '@pixel-index/layout-core';
 import { eq } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
 import JSZip from 'jszip';
+import { PNG } from 'pngjs';
 import { afterEach, assert, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { syncBuiltinAssets } from '../assets/builtinSync.js';
@@ -15,7 +18,7 @@ import type { ApiConfig } from '../config.js';
 import * as schema from '../db/schema.js';
 import { createTestDatabase, type Harness } from '../db/test-support/harness.js';
 import { buildServer } from '../server.js';
-import { characterZip, petZip, rotationAssetZip, simpleAssetZip } from '../test-support/assetZip.js';
+import { petZip, rotationAssetZip, simpleAssetZip } from '../test-support/assetZip.js';
 import { testConfig } from '../test-support/config.js';
 import { insertUser } from '../test-support/layouts.js';
 import type { ImportReportBody } from './import.js';
@@ -124,7 +127,12 @@ async function restore(at: Instance, payload: Buffer): Promise<ImportReportBody>
 
 const NOTHING = { created: 0, updated: 0, failed: [] };
 
-/** Every published row, without what legitimately differs between two databases. */
+/**
+ * Every published row, without what legitimately differs between two
+ * databases. For an asset that is also what only described the original
+ * upload, which a backup does not have: the upload itself, the id it asked
+ * for, and what its PNGs were called.
+ */
 async function published({ harness: { db } }: Instance) {
   const discordIds = new Map((await db.select().from(schema.users)).map((user) => [user.id, user.discordId]));
   const normalise = <T extends { authorUserId: string; updatedAt: Date }>({ authorUserId, updatedAt: _, ...row }: T) => ({
@@ -134,7 +142,13 @@ async function published({ harness: { db } }: Instance) {
   const withoutId = <T extends { id: string }>({ id: _, ...row }: T) => row;
   return {
     layouts: (await db.select().from(schema.layouts).orderBy(schema.layouts.slug)).map(normalise).map(withoutId),
-    assets: (await db.select().from(schema.customAssets).orderBy(schema.customAssets.assetId)).map(normalise).map(withoutId),
+    assets: (await db.select().from(schema.customAssets).orderBy(schema.customAssets.assetId))
+      .map(normalise)
+      .map(withoutId)
+      .map(({ rawZip: _raw, requestedAssetId: _requested, manifest, ...row }) => ({
+        ...row,
+        manifest: (manifest as { file?: string }[]).map(({ file: _file, ...leaf }) => leaf),
+      })),
     // Their id is their public address, so it has to survive too.
     soundtracks: (await db.select().from(schema.soundtracks).orderBy(schema.soundtracks.code)).map(normalise),
   };
@@ -152,6 +166,86 @@ async function editJson(zip: JSZip, path: string, change: Record<string, unknown
   zip.file(path, JSON.stringify({ ...(JSON.parse(text) as object), ...change }));
 }
 
+const SECRET = 'not meant for publication';
+
+/** Pixels that all differ, some see-through, and a text chunk as image editors leave behind. */
+function paintedPng(width: number, height: number, seed = 0): Buffer {
+  const png = new PNG({ width, height });
+  for (let i = 0; i < width * height; i++) {
+    png.data.set([(i + seed) % 256, (i * 7) % 256, (i * 13 + seed) % 256, [255, 128, 2, 0][i % 4] ?? 0], i * 4);
+  }
+  const bytes = PNG.sync.write(png);
+  const typeAndText = Buffer.from(`tEXtComment\0${SECRET}`);
+  const length = Buffer.alloc(4);
+  length.writeUInt32BE(typeAndText.length - 4);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(typeAndText));
+  const afterHeader = 8 + 25;
+  return Buffer.concat([bytes.subarray(0, afterHeader), length, typeAndText, crc, bytes.subarray(afterHeader)]);
+}
+
+/** An upload with everything a backup must not pass on: a stray file, an unknown manifest field, PNG text. */
+async function untidyZip(manifest: Record<string, unknown>, pngs: Record<string, Buffer>): Promise<Buffer> {
+  const zip = new JSZip();
+  zip.file('manifest.json', JSON.stringify({ ...manifest, comment: SECRET }));
+  for (const [name, png] of Object.entries(pngs)) zip.file(name, png);
+  zip.file('notes.txt', SECRET);
+  return zip.generateAsync({ type: 'nodebuffer', comment: SECRET });
+}
+
+const leaf = (id: string, extra: Record<string, unknown> = {}) => ({
+  type: 'asset', id, file: `${id.toLowerCase()}.png`, width: 16, height: 32, footprintW: 1, footprintH: 2, ...extra,
+});
+
+/** Furniture using everything a manifest can say: nested groups, states, animations, mirroring. */
+async function furnitureZip(id: string, root: Record<string, unknown>, leafIds: string[]): Promise<Buffer> {
+  const pngs = leafIds.map((leafId, n) => [`${leafId.toLowerCase()}.png`, paintedPng(16, 32, n * 50)] as const);
+  return untidyZip(
+    { id, name: id, category: 'desks', canPlaceOnWalls: true, canPlaceOnSurfaces: true, backgroundTiles: 1, type: 'group', ...root },
+    Object.fromEntries(pngs),
+  );
+}
+
+/** Built like upstream's own PC. */
+const pcZip = (id: string) =>
+  furnitureZip(
+    id,
+    {
+      groupType: 'rotation',
+      rotationScheme: '3-way-mirror',
+      members: [
+        {
+          type: 'group', groupType: 'state', orientation: 'front', members: [
+            { type: 'group', groupType: 'animation', state: 'on', members: [0, 1, 2].map((frame) => leaf(`${id}_ON_${frame}`, { frame })) },
+            leaf(`${id}_OFF`, { state: 'off' }),
+          ],
+        },
+        leaf(`${id}_BACK`, { orientation: 'back' }),
+        leaf(`${id}_SIDE`, { orientation: 'side', mirrorSide: true }),
+      ],
+    },
+    [`${id}_ON_0`, `${id}_ON_1`, `${id}_ON_2`, `${id}_OFF`, `${id}_BACK`, `${id}_SIDE`],
+  );
+
+/** Two animations whose members, not their groups, say where they face, and a still between their frames. */
+const fanZip = (id: string) =>
+  furnitureZip(
+    id,
+    {
+      members: [
+        { type: 'group', groupType: 'animation', members: [1, 0].map((frame) => leaf(`${id}_A${frame}`, { frame, orientation: 'front' })) },
+        leaf(`${id}_STILL`),
+        { type: 'group', groupType: 'animation', orientation: 'front', members: [0, 1].map((frame) => leaf(`${id}_B${frame}`, { frame })) },
+        { type: 'group', groupType: 'rotation', rotationScheme: '2-way', members: [leaf(`${id}_SIDE`, { orientation: 'side' })] },
+      ],
+    },
+    [`${id}_A0`, `${id}_A1`, `${id}_STILL`, `${id}_B0`, `${id}_B1`, `${id}_SIDE`],
+  );
+
+/** A group of one, which is not the same as no group: it has a state, and an id of its own. */
+const lampZip = (id: string) =>
+  furnitureZip(id, { members: [leaf(`${id}_LIT`, { state: 'on', orientation: 'left' })] }, [`${id}_LIT`]);
+
 /** Two authors' layout, one asset of each kind and more, and soundtracks, published long ago. */
 async function publishEverything(at: Instance): Promise<{ ana: string; ben: string; tune: string }> {
   const ana = await token(at.config, await insertUser(at.harness.db, ANA));
@@ -167,10 +261,15 @@ async function publishEverything(at: Instance): Promise<{ ana: string; ben: stri
   await uploadAsset(at, ana, await simpleAssetZip('MY_CHAIR'));
   // Takes the suffixed id MY_CHAIR_2: its own manifest still says MY_CHAIR.
   await uploadAsset(at, ben, await rotationAssetZip('MY_CHAIR'));
-  await uploadAsset(at, ana, await characterZip('MY_HERO'));
-  await uploadAsset(at, ben, await petZip('MY_CAT'));
+  await uploadAsset(at, ana, await untidyZip({ id: 'MY_HERO', name: 'My Hero' }, { 'hero.png': paintedPng(128, 96) }));
+  await uploadAsset(at, ben, await untidyZip({ id: 'MY_CAT', name: 'Test Pet' }, { 'cat.png': paintedPng(96, 96) }));
+  await uploadAsset(at, ana, await pcZip('MY_PC'));
+  // Suffixed, so every variant and animation is renamed with it.
+  await uploadAsset(at, ben, await pcZip('MY_PC'));
+  await uploadAsset(at, ana, await fanZip('MY_FAN'));
+  await uploadAsset(at, ana, await lampZip('MY_LAMP'));
   // A profile without a name of its own, so the file name decides the name and id.
-  await post(at, ben, '/api/v1/assets?fileName=Night%20Owl.json', 'application/json', '{"body":"flat"}');
+  await post(at, ben, '/api/v1/assets?fileName=Night%20Owl.json', 'application/json', '{"body":"flat","edits":{"1":"#fff"}}');
   const tune = await publishTune(at, ana, 'TOWN-5-8F3A21C0', 'Standup');
   await publishTune(at, ben, 'RAIN-1-00000001');
 
@@ -188,32 +287,34 @@ describe('a backup of everything users published', () => {
 
     const files = await JSZip.loadAsync(zip);
     const manifest = JSON.parse((await files.file('manifest.json')?.async('string')) ?? '') as BackupManifest;
-    expect(manifest).toMatchObject({ schemaVersion: 2, count: 1, assets: 5, soundtracks: 2 });
+    expect(manifest).toMatchObject({ schemaVersion: 2, count: 1, assets: 9, soundtracks: 2 });
 
     expect(await restore(target, zip)).toEqual({
       schemaVersion: 2,
       created: 1,
       updated: 0,
       failed: [],
-      assets: { created: 5, updated: 0, failed: [] },
+      assets: { created: 9, updated: 0, failed: [] },
       soundtracks: { created: 2, updated: 0, failed: [] },
     });
     const original = await published(source);
-    expect(original.assets.map((asset) => asset.assetId)).toEqual(['MY_CAT', 'MY_CHAIR', 'MY_CHAIR_2', 'MY_HERO', 'NIGHT_OWL']);
+    expect(original.assets.map((asset) => asset.assetId)).toEqual([
+      'MY_CAT', 'MY_CHAIR', 'MY_CHAIR_2', 'MY_FAN', 'MY_HERO', 'MY_LAMP', 'MY_PC', 'MY_PC_2', 'NIGHT_OWL',
+    ]);
     expect(await published(target)).toEqual(original);
 
     expect(await restore(target, zip)).toMatchObject({
       created: 0,
       updated: 1,
       failed: [],
-      assets: { created: 0, updated: 5, failed: [] },
+      assets: { created: 0, updated: 9, failed: [] },
       soundtracks: { created: 0, updated: 2, failed: [] },
     });
     expect(await published(target)).toEqual(original);
 
     const actions = await target.harness.db.select().from(schema.moderationActions);
     expect(actions.map(({ action, targetType, reason }) => [action, targetType, reason].join(' ')).sort()).toEqual([
-      ...Array<string>(10).fill('layout.import asset restore'),
+      ...Array<string>(18).fill('layout.import asset restore'),
       ...Array<string>(2).fill('layout.import layout restore'),
       ...Array<string>(4).fill('layout.import soundtrack restore'),
     ]);
@@ -228,12 +329,10 @@ describe('a backup of everything users published', () => {
     const zip = await JSZip.loadAsync(await backup(source));
     const paths = Object.values(zip.files).filter((file) => !file.dir).map((file) => file.name);
     expect(paths.filter((path) => path.startsWith('_assets/')).sort()).toEqual([
-      '_assets/MY_CAT/meta.json',
-      '_assets/MY_CAT/upload.zip',
-      '_assets/MY_CHAIR_2/meta.json',
-      '_assets/MY_CHAIR_2/upload.zip',
-      '_assets/MY_HERO/meta.json',
-      '_assets/MY_HERO/upload.zip',
+      ...['MY_CAT', 'MY_CHAIR_2', 'MY_FAN', 'MY_HERO', 'MY_LAMP', 'MY_PC', 'MY_PC_2'].flatMap((id) => [
+        `_assets/${id}/meta.json`,
+        `_assets/${id}/upload.zip`,
+      ]),
       '_assets/NIGHT_OWL/meta.json',
       '_assets/NIGHT_OWL/upload.json',
     ]);
@@ -244,6 +343,33 @@ describe('a backup of everything users published', () => {
       authorDiscordId: BEN.discordId,
       createdAt: '2026-02-03T04:05:06.789Z',
     });
+  });
+
+  it('passes on nothing of an upload that the site does not show', async () => {
+    await publishEverything(source);
+    const uploads = await source.harness.db.select().from(schema.customAssets);
+    const original = await JSZip.loadAsync(uploads.find((asset) => asset.assetId === 'MY_PC')?.rawZip ?? '');
+    expect(Object.keys(original.files)).toContain('notes.txt');
+
+    /** Every file in a zip, and in the zips inside it. */
+    const unpack = async (bytes: Buffer): Promise<[string, Buffer][]> => {
+      expect(bytes.includes(SECRET)).toBe(false); // as a zip comment
+      const zip = await JSZip.loadAsync(bytes);
+      const files: [string, Buffer][] = [];
+      for (const file of Object.values(zip.files)) {
+        if (file.dir) continue;
+        const content = await file.async('nodebuffer');
+        files.push([file.name, content], ...(file.name.endsWith('.zip') ? await unpack(content) : []));
+      }
+      return files;
+    };
+    const files = await unpack(await backup(source));
+    expect(files.filter(([name]) => name.endsWith('.png')).length).toBeGreaterThan(20);
+    for (const [name, content] of files) {
+      expect(name).toMatch(/\.(json|png|zip)$/);
+      expect(content.includes(SECRET), name).toBe(false);
+      expect(content.includes('tEXt'), name).toBe(false);
+    }
   });
 
   it('exports more assets than fit on one page', async () => {
@@ -286,7 +412,7 @@ describe('importing over existing entries', () => {
 
     const withChair = (id: string) =>
       edit(zip, async (files) => {
-        for (const other of ['MY_CHAIR', 'MY_CHAIR_2', 'MY_HERO', 'NIGHT_OWL']) files.remove(`_assets/${other}`);
+        for (const { name } of files.folder('_assets')?.filter((path) => !path.startsWith('MY_CAT/')) ?? []) files.remove(name);
         files.file(`_assets/${id}/upload.zip`, await simpleAssetZip(id));
         files.file(`_assets/${id}/meta.json`, JSON.stringify({ name: 'x', author: 'x', authorDiscordId: '100000000000000009' }));
       });
@@ -331,7 +457,7 @@ describe('importing entries that are not valid', () => {
 
     const report = await restore(target, zip);
     expect(report).toMatchObject({ created: 1, failed: [] });
-    expect(report.assets).toMatchObject({ created: 1, updated: 0 });
+    expect(report.assets).toMatchObject({ created: 5, updated: 0 });
     expect(Object.fromEntries(report.assets.failed.map(({ id, reason }) => [id, reason]))).toEqual({
       MY_CAT: 'the upload belongs to a different asset id',
       MY_CHAIR: expect.stringContaining('date-time') as string,

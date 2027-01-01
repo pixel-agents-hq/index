@@ -30,24 +30,27 @@
  * a single layout.
  *
  * **What may go in.** The scheduled workflow stores this zip as an artifact of
- * a public repository. Authors are therefore credited with the name and
- * Discord id the site shows, and nothing else about them is included. The one
- * thing the site does not show, besides hidden layouts, is an upload's
- * original file: `/assets/:assetId/download` rebuilds it, so stray files or
- * PNG metadata in the original are visible only here.
+ * a public repository, so beyond hidden layouts it holds nothing the site does
+ * not show. Authors are credited with the name and Discord id the site shows.
+ * Assets go in as rebuilt files, the same ones the download route serves, and
+ * never as `rawZip`: that is the original upload, and may hold stray files or
+ * PNG metadata its author never meant to publish.
  *
  * Buffered, not streamed: JSZip has to hold the whole archive to produce a
  * single `generateAsync()` result, and at today's scale (an admin-only route,
  * not the public index) that is a fine trade for the simplicity of "one zip,
  * one response". If the index grows large enough for this to matter, the fix
  * is a streaming zip writer piped straight to the response — worth doing
- * later, not worth the complexity now. Uploads are stored in the zip as they
- * are, already compressed, so the cost is about twice the size of the finished
- * zip for a moment: fine up to roughly 100 MB in a 512 MiB container, which is
- * beyond what the import accepts by default (`MAX_IMPORT_BYTES`). The one
- * thing this already does NOT do is hold a whole *database result set* in
+ * later, not worth the complexity now. Measured under a 512 MiB memory
+ * limit, 1500 ordinary assets made a 10 MB zip and peaked at 240 MB. Zips of
+ * up to about 50 MB are safe, which is also what the import accepts by default
+ * (`MAX_IMPORT_BYTES`); 90 MB only just fit, and 180 MB was killed.
+ *
+ * What this already does NOT do is hold a whole *database result set* in
  * memory at once: rows are paged in and each page's authors/tags are
- * batch-fetched together, the same shape `export.ts` uses for the public feed.
+ * batch-fetched together, the same shape `export.ts` uses for the public
+ * feed. Assets are paged one by one, because the decoded sprites of a single
+ * one can be tens of megabytes (#138).
  */
 
 import type { LayoutMeta } from '@pixel-index/layout-core';
@@ -55,7 +58,7 @@ import { and, asc, eq, gt, isNull } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
 import JSZip from 'jszip';
 
-import { looksLikeProfile } from '../assets/decodeProfile.js';
+import { buildAssetUpload } from '../assets/exportZip.js';
 import { assetAuthor } from '../assets/serialize.js';
 import { requireCapability } from '../auth/capability.js';
 import { constantTimeEqual } from '../auth/tokens.js';
@@ -83,8 +86,8 @@ export interface BackupExportRoutesDeps {
 
 /** How many rows are paged in — and how many authors/tags are batch-fetched — at a time. */
 const BATCH_SIZE = 200;
-/** Uploads are up to `MAX_ASSET_ZIP_BYTES` each, and arrive from Postgres as hex text. */
-const ASSET_BATCH_SIZE = 10;
+/** See the file header: sprites are too big to hold more than one asset's at a time. */
+const ASSET_BATCH_SIZE = 1;
 
 /** One layout row → the `meta.json` this backup ships beside its `layout.json`. */
 function toBackupMeta(layout: schema.Layout, author: schema.User | null, tags: string[]): LayoutMeta {
@@ -160,14 +163,14 @@ async function forEachPage<Row extends { id: string; authorUserId: string }>(
   db: AnyDatabase,
   pageSize: number,
   fetchPage: (after: string | undefined) => Promise<Row[]>,
-  add: (row: Row, authors: Map<string, schema.User>) => void,
+  add: (row: Row, authors: Map<string, schema.User>) => void | Promise<void>,
 ): Promise<number> {
   let count = 0;
   let after: string | undefined;
   for (;;) {
     const page = await fetchPage(after);
     const authors = await authorsForLayouts(db, page.map((row) => row.authorUserId));
-    for (const row of page) add(row, authors);
+    for (const row of page) await add(row, authors);
     count += page.length;
     after = page.at(-1)?.id;
     if (page.length < pageSize) return count;
@@ -181,12 +184,15 @@ function addAssets(zip: JSZip, db: AnyDatabase): Promise<number> {
     ASSET_BATCH_SIZE,
     (after) =>
       db
-        // Never `manifest` or `sprites`: the import decodes them from the upload again.
+        // Everything buildAssetUpload() needs, and not `rawZip` (see the file header).
         .select({
           id: customAssets.id,
           assetId: customAssets.assetId,
+          assetKind: customAssets.assetKind,
           name: customAssets.name,
-          rawZip: customAssets.rawZip,
+          category: customAssets.category,
+          manifest: customAssets.manifest,
+          sprites: customAssets.sprites,
           authorUserId: customAssets.authorUserId,
           createdAt: customAssets.createdAt,
         })
@@ -200,12 +206,11 @@ function addAssets(zip: JSZip, db: AnyDatabase): Promise<number> {
         )
         .orderBy(asc(customAssets.id))
         .limit(ASSET_BATCH_SIZE),
-    (row, authors) => {
+    async (row, authors) => {
       const meta: AssetBackupMeta = { name: row.name, ...credit(row, authors) };
-      // A view, not a copy. The driver types this as a Buffer, but PGlite's is a plain Uint8Array.
-      const bytes = Buffer.from(row.rawZip.buffer, row.rawZip.byteOffset, row.rawZip.byteLength);
-      const upload = looksLikeProfile(bytes) ? 'upload.json' : 'upload.zip';
-      zip.file(`_assets/${row.assetId}/${upload}`, bytes, { compression: 'STORE' });
+      const { extension, bytes } = await buildAssetUpload(row);
+      // Already compressed, so compressing it again would only cost time.
+      zip.file(`_assets/${row.assetId}/upload.${extension}`, bytes, { compression: 'STORE' });
       zip.file(`_assets/${row.assetId}/meta.json`, JSON.stringify(meta, null, 2));
     },
   );

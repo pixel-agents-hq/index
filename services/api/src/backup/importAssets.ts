@@ -9,6 +9,13 @@
  * id that belongs to *someone else* here is a reported failure, because these
  * ids are handed out per upload: the same id under another author is another
  * person's work, not an older copy of this one.
+ *
+ * An asset's file is the one the export rebuilt (`buildAssetUpload`), not the
+ * original upload, so after a restore `rawZip` holds the rebuilt one and
+ * `requestedAssetId` is the asset id itself. Everything published is the same,
+ * down to the pixel, except the PNG names in a furniture manifest. A character
+ * profile is composed again, so its pixels are those of the Pixel Agents
+ * pinned now.
  */
 
 import { Readable } from 'node:stream';
@@ -55,7 +62,7 @@ const assetMetaSchema = {
   properties: { name: { type: 'string', minLength: 1 }, ...creditProperties },
   required: ['name', 'author', 'authorDiscordId'],
 } as const;
-/** `_assets/<assetId>/meta.json`. Kind, category and tags are not in it: they come from the upload itself. */
+/** `_assets/<assetId>/meta.json`. Kind, category and tags are not in it: they come from the file beside it. */
 export type AssetBackupMeta = FromSchema<typeof assetMetaSchema>;
 
 const soundtrackSchema = {

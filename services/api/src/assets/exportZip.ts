@@ -32,7 +32,7 @@
  * variant — the original nested manifest tree an uploader wrote is not kept
  * anywhere), but pixel-agents' loader needs the *nested* `FurnitureManifest`
  * shape back (`manifest.ts`'s `ManifestAsset`/`ManifestGroup`). This
- * reconstructs one by grouping leaves first by `rotationScheme`, then by
+ * reconstructs one by grouping neighbouring leaves first by `rotationScheme`, then by
  * `animationGroup` — the two fields that can only be reproduced by an
  * ancestor `ManifestGroup` (they have no leaf-level equivalent in
  * `ManifestAsset`), everything else (`orientation`/`state`/`mirrorSide`/
@@ -54,6 +54,12 @@ import { profileOf } from './decodeProfile.js';
 import type { FlattenedAsset, FurnitureManifest, ManifestAsset, ManifestGroup, ManifestNode } from './manifest.js';
 import { encodeSpritePng } from './spritePng.js';
 
+/** What an export needs of a row: everything in it is already public. Never `rawZip`. */
+export type ExportableAsset = Pick<
+  schema.CustomAsset,
+  'assetId' | 'assetKind' | 'name' | 'category' | 'manifest' | 'sprites'
+>;
+
 function fileNameFor(leaf: FlattenedAsset): string {
   return `${leaf.id}.png`;
 }
@@ -74,47 +80,47 @@ function leafToAssetNode(leaf: FlattenedAsset): ManifestAsset {
   };
 }
 
-/** Groups leaves by a key derived from one field, preserving first-seen order. */
-function groupBy(leaves: FlattenedAsset[], key: (leaf: FlattenedAsset) => string): Map<string, FlattenedAsset[]> {
-  const buckets = new Map<string, FlattenedAsset[]>();
+/** Splits leaves into runs that share a key, so flattening them again keeps their order. */
+function runsBy(leaves: FlattenedAsset[], key: (leaf: FlattenedAsset) => string): [string, FlattenedAsset[]][] {
+  const runs: [string, FlattenedAsset[]][] = [];
   for (const leaf of leaves) {
-    const bucketKey = key(leaf);
-    const bucket = buckets.get(bucketKey);
-    if (bucket) bucket.push(leaf);
-    else buckets.set(bucketKey, [leaf]);
+    const last = runs.at(-1);
+    if (last?.[0] === key(leaf)) last[1].push(leaf);
+    else runs.push([key(leaf), [leaf]]);
   }
-  return buckets;
+  return runs;
 }
 
 /**
- * One `animationGroup` bucket → a `groupType: 'animation'` node. The node's
- * own `orientation`/`state` (not the members') are what `flattenManifest`
- * reads to recompute the same `animationGroup` string on re-flatten — see
- * the file header.
+ * One `animationGroup` run → a `groupType: 'animation'` node.
+ * `flattenManifest` recomputes that string as `<groupId>_<orientation>_<state>`
+ * from the node's own two fields, so they are read back out of it: the
+ * members' can differ. Neither reaches a member, which always states its own
+ * when its group had one.
  */
-function animationBucketToNode(leaves: FlattenedAsset[]): ManifestGroup {
-  const sorted = [...leaves].sort((a, b) => (a.frame ?? 0) - (b.frame ?? 0));
-  const first = sorted[0];
+function animationRunToNode(animationGroup: string, leaves: FlattenedAsset[]): ManifestGroup {
+  const suffix = animationGroup.slice((leaves[0]?.groupId.length ?? 0) + 1);
+  const split = suffix.startsWith('_') ? 0 : suffix.lastIndexOf('_');
+  const inMembersCase = (value: string, field: 'orientation' | 'state') =>
+    leaves.find((leaf) => leaf[field]?.toUpperCase() === value)?.[field] ?? value;
+  const orientation = inMembersCase(suffix.slice(0, split), 'orientation');
+  const state = inMembersCase(suffix.slice(split + 1), 'state');
   return {
     type: 'group',
     groupType: 'animation',
-    ...(first?.orientation ? { orientation: first.orientation } : {}),
-    ...(first?.state ? { state: first.state } : {}),
-    members: sorted.map(leafToAssetNode),
+    ...(orientation ? { orientation } : {}),
+    ...(state ? { state } : {}),
+    members: leaves.map(leafToAssetNode),
   };
 }
 
-function rotationBucketMembers(leaves: FlattenedAsset[]): ManifestNode[] {
-  const animationBuckets = groupBy(leaves, (leaf) => leaf.animationGroup ?? '');
-  const members: ManifestNode[] = [];
-  for (const [animationKey, bucketLeaves] of animationBuckets) {
-    if (animationKey === '') members.push(...bucketLeaves.map(leafToAssetNode));
-    else members.push(animationBucketToNode(bucketLeaves));
-  }
-  return members;
+function rotationRunMembers(leaves: FlattenedAsset[]): ManifestNode[] {
+  return runsBy(leaves, (leaf) => leaf.animationGroup ?? '').flatMap<ManifestNode>(([animationGroup, run]) =>
+    animationGroup ? [animationRunToNode(animationGroup, run)] : run.map(leafToAssetNode),
+  );
 }
 
-function buildFurnitureManifest(asset: schema.CustomAsset): FurnitureManifest {
+function buildFurnitureManifest(asset: ExportableAsset): FurnitureManifest {
   const leaves = asset.manifest as FlattenedAsset[];
   const first = leaves[0] as FlattenedAsset;
 
@@ -127,9 +133,17 @@ function buildFurnitureManifest(asset: schema.CustomAsset): FurnitureManifest {
     backgroundTiles: first.backgroundTiles ?? 0,
   };
 
-  // A lone leaf with no rotation/animation grouping — the docs' "simple asset" form.
-  if (leaves.length === 1 && !first.rotationScheme && !first.animationGroup) {
-    const only = leafToAssetNode(first);
+  // A lone leaf with nothing the docs' "simple asset" form has no field for.
+  const only = leafToAssetNode(first);
+  const isSimple =
+    first.id === asset.assetId &&
+    !first.rotationScheme &&
+    !first.animationGroup &&
+    !only.orientation &&
+    !only.state &&
+    !only.mirrorSide &&
+    only.frame === undefined;
+  if (leaves.length === 1 && isSimple) {
     return {
       ...base,
       type: 'asset',
@@ -141,18 +155,18 @@ function buildFurnitureManifest(asset: schema.CustomAsset): FurnitureManifest {
     };
   }
 
-  const rotationBuckets = groupBy(leaves, (leaf) => leaf.rotationScheme ?? '');
+  const rotationRuns = runsBy(leaves, (leaf) => leaf.rotationScheme ?? '');
 
   // The common case (one uniform rotationScheme, or none at all) — that one
-  // bucket IS the root group, not wrapped inside a second one.
-  if (rotationBuckets.size === 1) {
-    const [scheme, bucketLeaves] = [...rotationBuckets][0] as [string, FlattenedAsset[]];
+  // run IS the root group, not wrapped inside a second one.
+  if (rotationRuns.length === 1) {
+    const [scheme, run] = rotationRuns[0] as [string, FlattenedAsset[]];
     return {
       ...base,
       type: 'group',
       groupType: 'rotation',
       ...(scheme ? { rotationScheme: scheme } : {}),
-      members: rotationBucketMembers(bucketLeaves),
+      members: rotationRunMembers(run),
     };
   }
 
@@ -162,15 +176,15 @@ function buildFurnitureManifest(asset: schema.CustomAsset): FurnitureManifest {
   // scheme becomes its own nested rotation group, sibling to any leaves with
   // no scheme at all.
   const topMembers: ManifestNode[] = [];
-  for (const [scheme, bucketLeaves] of rotationBuckets) {
-    const members = rotationBucketMembers(bucketLeaves);
+  for (const [scheme, run] of rotationRuns) {
+    const members = rotationRunMembers(run);
     if (scheme === '') topMembers.push(...members);
     else topMembers.push({ type: 'group', groupType: 'rotation', rotationScheme: scheme, members });
   }
   return { ...base, type: 'group', groupType: 'rotation', members: topMembers };
 }
 
-function addFurniture(zip: JSZip, asset: schema.CustomAsset): void {
+function addFurniture(zip: JSZip, asset: ExportableAsset): void {
   const manifest = buildFurnitureManifest(asset);
   const folder = zip.folder(`assets/furniture/${asset.assetId}`);
   if (!folder) return;
@@ -184,7 +198,7 @@ function addFurniture(zip: JSZip, asset: schema.CustomAsset): void {
   }
 }
 
-function addPet(zip: JSZip, asset: schema.CustomAsset): void {
+function addPet(zip: JSZip, asset: ExportableAsset): void {
   // decodePet.ts always writes a single-element manifest array (schema.ts's
   // own comment on `manifest`: "character and pet are always a
   // single-element array").
@@ -198,7 +212,7 @@ function addPet(zip: JSZip, asset: schema.CustomAsset): void {
   folder.file('pet.png', encodePetSheet(frames));
 }
 
-function addCharacter(zip: JSZip, asset: schema.CustomAsset, index: number): void {
+function addCharacter(zip: JSZip, asset: ExportableAsset, index: number): void {
   // Same single-element-manifest invariant as addPet() above.
   const [entry] = asset.manifest as [{ id: string }];
   const frames = (asset.sprites as Record<string, CharacterFrames>)[entry.id];
@@ -213,7 +227,7 @@ function addCharacter(zip: JSZip, asset: schema.CustomAsset, index: number): voi
  * Character-kind assets are numbered sequentially (`char_0`, `char_1`, ...)
  * in that same order.
  */
-export async function buildAssetsExportZip(assets: schema.CustomAsset[]): Promise<Buffer> {
+export async function buildAssetsExportZip(assets: ExportableAsset[]): Promise<Buffer> {
   const zip = new JSZip();
   let characterIndex = 0;
   for (const asset of assets) {
@@ -231,4 +245,24 @@ export async function buildAssetsExportZip(assets: schema.CustomAsset[]): Promis
     }
   }
   return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+}
+
+/**
+ * One asset as a file `POST /api/v1/assets` accepts, holding only what the
+ * site already publishes: what the admin backup stores (#151). Furniture and
+ * pets are the download as it is. A character's download cannot be uploaded
+ * (see the file header: no id, no name), so its sheet gets a manifest, and a
+ * character profile is the config `/profile.json` serves.
+ */
+export async function buildAssetUpload(asset: ExportableAsset): Promise<{ extension: 'zip' | 'json'; bytes: Buffer }> {
+  if (asset.assetKind !== 'character') return { extension: 'zip', bytes: await buildAssetsExportZip([asset]) };
+
+  // Not indented: pixel edits could otherwise push it past MAX_PROFILE_BYTES.
+  const profile = profileOf(asset.manifest);
+  if (profile) return { extension: 'json', bytes: Buffer.from(JSON.stringify(profile)) };
+
+  const zip = new JSZip();
+  addCharacter(zip, asset, 0);
+  zip.file('assets/characters/manifest.json', JSON.stringify({ id: asset.assetId, name: asset.name }, null, 2));
+  return { extension: 'zip', bytes: await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' }) };
 }

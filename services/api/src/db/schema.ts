@@ -442,7 +442,10 @@ export const customAssets = pgTable(
      * shape that kind's decode module produces and the renderer expects back.
      */
     sprites: jsonb('sprites').notNull(),
-    /** The original upload, verbatim — provenance, and a re-decode source if the pipeline ever changes. */
+    /**
+     * The original upload, verbatim — provenance, and a re-decode source if the pipeline ever changes.
+     * Not published and not backed up: an asset restored from a backup has the rebuilt files here (#151).
+     */
     rawZip: bytea('raw_zip').notNull(),
 
     authorUserId: uuid('author_user_id')

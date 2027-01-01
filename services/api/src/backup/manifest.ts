@@ -14,7 +14,8 @@
 /**
  * - 1: layouts only, `<slug>/{layout.json,meta.json}`.
  * - 2 (#151): also `_assets/<assetId>/{upload.zip|upload.json,meta.json}` and
- *   `_soundtracks/<id>.json`. A slug cannot start with `_`, so neither can
+ *   `_soundtracks/<id>.json`. An upload is a file rebuilt from what the site
+ *   shows (`buildAssetUpload`), never the original. A slug cannot start with `_`, so neither can
  *   clash with a layout, and an API that only knows version 1 skips them.
  *
  * The import accepts every version up to this one.

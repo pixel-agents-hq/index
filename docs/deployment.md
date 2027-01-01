@@ -214,9 +214,9 @@ public and hidden layout, mirroring `seed/`'s own `<slug>/{layout.json,meta.json
 every custom asset (`_assets/<assetId>/`) and every soundtrack (`_soundtracks/<id>.json`).
 The run's summary says how many of each it saved, and warns if the API is too old to include
 assets and soundtracks. Any signed-in GitHub user can download the artifacts of a public
-repository. The zip credits authors with the name and Discord ID that the site shows, but it
-has two things the site does not: hidden layouts, and the files of an asset exactly as they
-were uploaded, with any stray file or image metadata in them.
+repository, so apart from hidden layouts the zip holds nothing that the site does not show. It
+credits authors with the name and Discord ID on the site, and has an asset's files as the site
+offers them for download, not the original upload.
 Unlike `vendor-update.yml` there is no `seed/`-only fallback: a backup of four demo
 layouts is not a backup of production, so the job refuses outright with no
 `PRODUCTION_API_BASE_URL` set rather than quietly running against nothing.
@@ -345,8 +345,11 @@ What the import does:
   These are overwritten and brought back in the same way, and keep their IDs, so links still
   work. An ID that by now belongs to someone else, or to a built-in asset, is left alone and
   listed under `failed`.
-- **Characters published as a profile need the renderer**, which draws them again. If it is
-  down they are listed under `failed`: start it and repeat the import.
+- **Characters published as a profile need the renderer**, which draws them again with the
+  pinned Pixel Agents. If it is down they are listed under `failed`: start it and repeat the import.
+- **An asset's original upload is not restored.** The asset looks and works the same, but the
+  database then holds the rebuilt files. These can be larger than the original: if one is
+  rejected for its size, raise `MAX_ASSET_ZIP_BYTES` and repeat the import.
 - **Backups made before custom assets and soundtracks were included still work.** They restore
   the layouts.
 - **It does not cover the rest.** Anything deleted before the backup, user accounts beyond the
@@ -469,10 +472,9 @@ Tuning knobs with working defaults you can usually ignore: `API_HOST`, `API_PORT
 `services/api/src/config.ts` is the authoritative list. `MAX_IMPORT_BYTES` (default 50MB)
 is the one exception to `API_BODY_LIMIT_BYTES` above (#63) — `POST
 /api/v1/admin/backup/import`'s own, larger body-size cap, since it accepts a zip of
-everything users published. An uploaded asset is usually a few kilobytes and at most
-`MAX_ASSET_ZIP_BYTES` (default 5MB), and `backup.yml` warns when a backup outgrows the default. The API
-builds and reads the zip in memory: with the usual 512 MiB container limit, backups of up to
-roughly 100MB are fine.
+everything users published. An asset usually takes a few kilobytes, and `backup.yml` warns when
+a backup outgrows the default. The API builds and reads the zip in memory, so raise the
+container's memory limit too (512 MiB by default) before a backup grows much beyond 50MB.
 
 ### The `web` container
 

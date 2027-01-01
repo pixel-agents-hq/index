@@ -712,6 +712,11 @@ describe('POST /compose-character', () => {
       const { status, body } = await compose({ config: JSON.stringify({ ...unnamed, v: 34 }), fileName: 'Office Hero.json' });
       expect(status).toBe(200);
       expect(body.profile).toMatchObject({ name: 'Office Hero', v: 35 });
+
+      // The API backs up this profile, not the original file: composing it
+      // again has to give the same character (backup/importAssets.ts).
+      const again = await compose({ config: JSON.stringify(body.profile), fileName: 'Office Hero.json' });
+      expect(again).toEqual({ status, body });
     },
     RENDER_TIMEOUT,
   );
