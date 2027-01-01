@@ -41,20 +41,37 @@ interface ManifestShape {
   failedAssets?: unknown;
 }
 
+/** The file's bytes. `FileReader`, not `Blob.arrayBuffer()`, which jsdom lacks. */
+function readBytes(file: Blob): Promise<Uint8Array> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(new Uint8Array(reader.result as ArrayBuffer));
+    reader.onerror = () => reject(reader.error ?? new Error('The file could not be read.'));
+    reader.readAsArrayBuffer(file);
+  });
+}
+
 export async function inspectBackup(file: Blob): Promise<InspectResult> {
   // Loaded here rather than at the top: only this admin page needs a zip
-  // reader, and the rest of the site should not download one.
-  const { default: JSZip } = await import('jszip');
-  let zip: InstanceType<typeof JSZip>;
+  // reader, and the rest of the site should not download one. fflate, not
+  // jszip (which the API uses): jszip's types pull Node's globals into this
+  // browser app's type program.
+  const [{ unzipSync, strFromU8 }, bytes] = await Promise.all([import('fflate'), readBytes(file)]);
+
+  // Only manifest.json is decompressed; every other entry is just a name.
+  const paths: string[] = [];
+  let unzipped: Record<string, Uint8Array>;
   try {
-    zip = await JSZip.loadAsync(file);
+    unzipped = unzipSync(bytes, {
+      filter: (entry) => {
+        if (!entry.name.endsWith('/')) paths.push(entry.name);
+        return entry.name === 'manifest.json';
+      },
+    });
   } catch {
     return { ok: false, problem: 'This file is not a zip. Pick the backup.zip a backup run produced.' };
   }
 
-  const paths = Object.values(zip.files)
-    .filter((entry) => !entry.dir)
-    .map((entry) => entry.name);
   const layouts = distinct(paths, LAYOUT);
   const assets = distinct(paths, ASSET);
   const soundtracks = distinct(paths, SOUNDTRACK);
@@ -80,10 +97,10 @@ export async function inspectBackup(file: Blob): Promise<InspectResult> {
   }
 
   let manifest: ManifestShape | null = null;
-  const manifestFile = zip.file('manifest.json');
-  if (manifestFile) {
+  const manifestBytes = unzipped['manifest.json'];
+  if (manifestBytes) {
     try {
-      manifest = JSON.parse(await manifestFile.async('string')) as ManifestShape | null;
+      manifest = JSON.parse(strFromU8(manifestBytes)) as ManifestShape | null;
     } catch {
       return { ok: false, problem: 'manifest.json in this zip is not valid JSON. The zip is damaged.' };
     }

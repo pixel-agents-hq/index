@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import JSZip from 'jszip';
+import { strToU8, zipSync } from 'fflate';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -33,17 +33,16 @@ const EMPTY_KIND = { created: 0, updated: 0, failed: [] };
 
 /** A backup in the shape GET /api/v1/admin/backup makes (services/api/src/backup/manifest.ts). */
 async function backupZip(options: BackupOptions = {}): Promise<File> {
-  return new File([await backupBytes(options)], 'backup.zip', { type: 'application/zip' });
+  return new File([backupBytes(options)], 'backup.zip', { type: 'application/zip' });
 }
 
 interface BackupOptions { version?: 1 | 2 | 3; manifest?: boolean; omitted?: number }
 
-async function backupBytes(options: BackupOptions): Promise<ArrayBuffer> {
+function backupBytes(options: BackupOptions): ArrayBuffer {
   const { version = 2, manifest = true, omitted = 0 } = options;
-  const zip = new JSZip();
+  const zip: Record<string, Uint8Array> = {};
   if (manifest) {
-    zip.file(
-      'manifest.json',
+    zip['manifest.json'] = strToU8(
       JSON.stringify({
         schemaVersion: version,
         generatedAt: '2027-01-01T03:00:00.000Z',
@@ -59,14 +58,14 @@ async function backupBytes(options: BackupOptions): Promise<ArrayBuffer> {
       }),
     );
   }
-  zip.file('blue-office/layout.json', '{}');
-  zip.file('blue-office/meta.json', '{}');
+  zip['blue-office/layout.json'] = strToU8('{}');
+  zip['blue-office/meta.json'] = strToU8('{}');
   if (version >= 2) {
-    zip.file('_assets/chair-1/upload.zip', 'zip');
-    zip.file('_assets/chair-1/meta.json', '{}');
-    zip.file('_soundtracks/tune-1.json', '{}');
+    zip['_assets/chair-1/upload.zip'] = strToU8('zip');
+    zip['_assets/chair-1/meta.json'] = strToU8('{}');
+    zip['_soundtracks/tune-1.json'] = strToU8('{}');
   }
-  return zip.generateAsync({ type: 'arraybuffer' });
+  return zipSync(zip).buffer;
 }
 
 type ImportHandler = (init: RequestInit | undefined, url: string) => Promise<Response> | Response;
@@ -233,10 +232,9 @@ describe('BackupPage', () => {
 
   it('refuses GitHub’s download, which has backup.zip inside another zip', async () => {
     const fetchMock = stubFetch();
-    const outer = new JSZip();
-    outer.file('backup.zip', await backupBytes({}));
+    const outer = zipSync({ 'backup.zip': new Uint8Array(backupBytes({})) });
     renderPage();
-    await pickFile(new File([await outer.generateAsync({ type: 'arraybuffer' })], 'backup (1).zip'));
+    await pickFile(new File([outer.buffer], 'backup (1).zip'));
     expect(await screen.findByText(/holds another zip.*unpack it/)).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /^Import into/ })).not.toBeInTheDocument();
     expect(importCalls(fetchMock)).toHaveLength(0);
