@@ -551,6 +551,18 @@ jobs:
           [ "$(pod renderer)" = "$renderer" ]
           [ "$(pod web)" = "$web" ]
 
+      - name: The renderer is restarted when its Vite server dies
+        run: |
+          renderer() { kubectl -n pixel-index get pod -l app.kubernetes.io/component=renderer -o jsonpath="{.items[0].status.containerStatuses[0].$1}"; }
+          [ "$(renderer restartCount)" = 0 ]
+          # The container may be gone before exec can report success.
+          kubectl -n pixel-index exec deploy/pixel-index-renderer -- \
+            sh -c 'kill -KILL $(grep -l "[.]bin/vite" /proc/[0-9]*/cmdline | cut -d/ -f3)' || true
+          for _ in $(seq 60); do [ "$(renderer restartCount)" = 1 ] && break; sleep 1; done
+          [ "$(renderer restartCount)" = 1 ]
+          [ "$(renderer lastState.terminated.exitCode)" = 1 ]
+          kubectl -n pixel-index rollout status deploy/pixel-index-renderer --timeout=5m
+
       - name: Show the cluster's state
         if: failure()
         run: |

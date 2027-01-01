@@ -15,7 +15,7 @@ import {
   readJsonOrNull,
   upstreamAssetsDir,
 } from '@pixel-index/layout-core';
-import { type Browser, chromium } from 'playwright';
+import { type Browser, chromium, type LaunchOptions } from 'playwright';
 
 import type { DevServer } from './devServer.js';
 import { decodeSpritePng } from './spritePng.js';
@@ -241,6 +241,8 @@ export interface RendererDeps {
   concurrency: number;
   defaultTimeoutMs: number;
   upstreamDir?: string;
+  /** Hears about the browser dying without `close()` being called. */
+  onBrowserExit?: (error: Error) => void;
 }
 
 export class Renderer {
@@ -253,8 +255,12 @@ export class Renderer {
     this.defaultLayoutFile = defaultLayoutFilename(deps.upstreamDir);
   }
 
-  async start(): Promise<void> {
-    this.browser ??= await chromium.launch();
+  async start(options?: LaunchOptions): Promise<void> {
+    if (this.browser) return;
+    this.browser = await chromium.launch(options);
+    this.browser.on('disconnected', () => {
+      if (this.browser) this.deps.onBrowserExit?.(new Error('The browser exited.'));
+    });
   }
 
   get inFlight(): number {
@@ -648,8 +654,9 @@ export class Renderer {
   }
 
   async close(): Promise<void> {
-    await this.browser?.close();
+    const browser = this.browser;
     this.browser = undefined;
+    await browser?.close();
   }
 }
 
