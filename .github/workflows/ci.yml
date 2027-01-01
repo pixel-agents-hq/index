@@ -565,6 +565,7 @@ jobs:
       # down to the digest. A rebuild could differ: base image tags move.
       - name: Save the tested images
         run: |
+          mkdir "$RUNNER_TEMP/images"
           for component in api renderer web; do
             digest=$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/$component.json")
             skopeo copy --preserve-digests --src-tls-verify=false \
