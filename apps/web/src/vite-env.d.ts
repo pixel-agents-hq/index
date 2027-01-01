@@ -32,6 +32,8 @@ declare const __PIXEL_AGENTS_REPO__: string | null;
 // imports. The focused live-office wrapper intentionally does not import that
 // test harness, but two shared modules still reference the optional log.
 interface Window {
+  /** Set by the Docker image's /config.js (`runtime-config.sh`); absent on Pages, Vercel and in dev. */
+  __PIXEL_INDEX_CONFIG__?: { apiBaseUrl?: string };
   __pixelAgentsTestHooks?: {
     playedSounds?: { kind: string; at: number }[];
     messageLog?: {

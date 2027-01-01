@@ -206,7 +206,8 @@ documents the actual path: contact a moderator directly.
   every authorization decision live in `services/api`.
 - **No hostnames in source.** The API base URL is `VITE_API_BASE_URL`, build-time config
   with a documented local-dev default (`.env.example`) — never baked in for production,
-  so self-hosters never inherit an owner's own deployment.
+  so self-hosters never inherit an owner's own deployment. The Docker image overrides it
+  at container start with `API_BASE_URL` (`runtime-config.sh`).
 - **Deep links need help.** Pages has no rewrite rules. Chosen: the `404.html` fallback
   (`vite.config.ts`'s `ghPagesSpaFallback` plugin + `index.html`'s restore script,
   <https://github.com/rafgraph/spa-github-pages>), not hash routing — clean URLs

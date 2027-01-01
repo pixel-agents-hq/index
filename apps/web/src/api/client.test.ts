@@ -165,3 +165,28 @@ describe('getLayoutJson', () => {
     );
   });
 });
+
+describe('the API base URL', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.resetModules();
+  });
+
+  async function baseUrl() {
+    vi.resetModules();
+    return (await import('./client')).API_BASE_URL;
+  }
+
+  it('prefers the address the container was started with over the built-in one', async () => {
+    vi.stubEnv('VITE_API_BASE_URL', 'https://built-in.example.com');
+    vi.stubGlobal('__PIXEL_INDEX_CONFIG__', { apiBaseUrl: 'https://runtime.example.com' });
+    await expect(baseUrl()).resolves.toBe('https://runtime.example.com');
+  });
+
+  it('falls back to the built-in address without a runtime one', async () => {
+    vi.stubEnv('VITE_API_BASE_URL', 'https://built-in.example.com');
+    await expect(baseUrl()).resolves.toBe('https://built-in.example.com');
+    vi.stubGlobal('__PIXEL_INDEX_CONFIG__', {});
+    await expect(baseUrl()).resolves.toBe('https://built-in.example.com');
+  });
+});

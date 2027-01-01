@@ -361,7 +361,7 @@ than one restart per missing value.
 | `DISCORD_OAUTH_TOKEN_ENCRYPTION_KEY` | With a guild | `openssl rand -base64 32` | **API-only secret.** Encrypts retained Discord OAuth grants in Postgres. |
 | `DISCORD_MEMBERSHIP_CACHE_TTL_MS` | No | `60000` | Recommended one-minute role/membership cache. |
 | `BACKUP_API_KEY` | No | `openssl rand -base64 32` | **API-only secret** (#63). Static shared secret `backup.yml` sends as `X-Backup-Api-Key` on `GET /api/v1/admin/backup`. Rejected below 32 characters. Unset means that route is admin-session-only — see "`BACKUP_API_KEY`" above. |
-| `VITE_API_BASE_URL` | Only if you build the `web` image | `https://api.example.com` | **Build-time**, baked into the bundle by `apps/web/Dockerfile`. `docker compose build web` after a change — restarting is not enough. |
+| `VITE_API_BASE_URL` | **Yes** | `https://api.example.com` | Where the browser reaches the API, no trailing slash. Compose passes it to the `web` container as `API_BASE_URL`, read at startup: `docker compose up -d web` after a change, no rebuild. See "The `web` container" below. |
 | `API_COMMIT` | No | `$(git rev-parse HEAD)` | **Build-time**, baked into the `api` image by `services/api/Dockerfile`. Unset means `GET /` and `GET /api/v1/meta` report `commit: null` — see below. |
 | `API_TRUST_PROXY` | No (`true` by default in the app) | `true` | Compose ships `false`. Flip it to `true` the moment a reverse proxy is in front — see above. |
 | `WEB_PORT` / `API_PORT_HOST` | No | `8080` / `3000` | Host ports. |
@@ -374,6 +374,22 @@ Tuning knobs with working defaults you can usually ignore: `API_HOST`, `API_PORT
 is the one exception to `API_BODY_LIMIT_BYTES` above (#63) — `POST
 /api/v1/admin/backup/import`'s own, larger body-size cap, since it accepts a zip of
 potentially hundreds of layouts rather than one.
+
+### The `web` container
+
+One image serves any deployment. What it expects from Compose, Kubernetes or plain
+`docker run`:
+
+| | |
+|---|---|
+| Port | `8080`, plain HTTP. Health check: `GET /healthz`. |
+| User | `101`, non-root. Needs no capabilities. |
+| Writable paths | `/tmp` only (generated `config.js`, nginx's pid and temp files). With a read-only root filesystem, mount a `tmpfs` or `emptyDir` there. |
+| `API_BASE_URL` | Where the browser reaches the API, for example `https://api.example.com`. `http` or `https`, no trailing slash; the container refuses to start on anything else. Unset means the `VITE_API_BASE_URL` build argument, or `http://localhost:3000` without one. |
+
+At startup the container writes `API_BASE_URL` into `/config.js`, which every page loads
+before the bundle. GitHub Pages and Vercel builds neither have nor request that file: they
+keep using the baked-in `VITE_API_BASE_URL`.
 
 ### The pinned commit ships as a file
 
@@ -619,9 +635,10 @@ JS=$(curl -s "$SITE/" | grep -oE '/[a-z-]*/?assets/[^"]*\.js' | head -1)
 curl -s "$SITE$JS" | grep -c 'api\.example\.com'   # 0 means the build never saw the variable
 ```
 
-`VITE_API_BASE_URL` is baked in at build time, so a correct variable set *after* the last
+On Pages and Vercel, `VITE_API_BASE_URL` is baked in at build time, so a correct variable set *after* the last
 build changes nothing until you rebuild. If the count is 0 and `localhost:3000` is present
 instead, that is exactly what happened: rebuild rather than hunting for a config error.
+For the self-hosted `web` container, check `curl $SITE/config.js` instead.
 
 A CORS failure in the browser
 console means the origin you are *browsing from* is missing from `PUBLIC_WEB_ORIGIN` (or
@@ -660,8 +677,8 @@ outside the compose network at all (see `services/api/README.md`'s note on
 
 Whatever domains you put in front of `web` and `api`, update `.env`'s
 `PUBLIC_WEB_ORIGIN` and `PUBLIC_API_ORIGIN` to match exactly (scheme + host, no path, no
-trailing slash) and rebuild (`docker compose up --build`) — these are baked into CORS's
-allowlist and the frontend's build-time API base URL, not read at request time.
+trailing slash), set `VITE_API_BASE_URL` to the API's, and recreate the containers
+(`docker compose up -d`) — all three are read when a container starts, not per request.
 
 ### Set `API_TRUST_PROXY=true` once you add one
 
@@ -688,7 +705,7 @@ services:
       - "traefik.http.routers.pixel-index-web.rule=Host(`gallery.example.com`)"
       - "traefik.http.routers.pixel-index-web.entrypoints=websecure"
       - "traefik.http.routers.pixel-index-web.tls.certresolver=letsencrypt"
-      - "traefik.http.services.pixel-index-web.loadbalancer.server.port=80"
+      - "traefik.http.services.pixel-index-web.loadbalancer.server.port=8080"
 
   api:
     labels:
@@ -711,7 +728,7 @@ A `Caddyfile` alongside (not replacing) this repo's compose file:
 
 ```text
 gallery.example.com {
-    reverse_proxy web:80
+    reverse_proxy web:8080
 }
 
 api.example.com {

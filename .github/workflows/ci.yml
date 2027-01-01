@@ -156,6 +156,11 @@ jobs:
       - name: Build the web SPA
         run: npm run build --workspace @pixel-index/web
 
+      # Only the Docker image serves a /config.js. This is the build Pages and
+      # Vercel ship, where asking for one would 404 on every page load.
+      - name: The static build does not request the Docker image's config.js
+        run: "! grep -l 'config\\.js' apps/web/dist/*.html"
+
       # The avatar package is private for now but kept ready to publish
       # (packages/pixatar/PUBLISHING.md): this is the tarball `npm publish`
       # would ship, so a packaging slip shows on the PR rather than on the day
@@ -212,6 +217,10 @@ jobs:
     # started calling `furnitureCategories()`) shipped broken and was only
     # caught by hand later: `api-e2e` below builds the real `services/api`
     # and `services/renderer` images every run, but nothing built this one.
+    env:
+      # Meets Kubernetes' `restricted` Pod Security Standard, plus a read-only
+      # root filesystem: /tmp is the only writable path.
+      HARDENED: --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges
     steps:
       - uses: actions/checkout@v4
         with:
@@ -226,7 +235,7 @@ jobs:
       # navigation worked. Load each kind for real.
       - name: The web image serves app routes, build files and misses correctly
         run: |
-          docker run -d --name web -p 8080:80 pixel-index-web
+          docker run -d --name web -p 8080:8080 $HARDENED -e API_BASE_URL=http://localhost:9001 pixel-index-web
           for i in $(seq 1 30); do curl -fsS http://localhost:8080/healthz >/dev/null && break; sleep 1; done
           expect() { # path, status, header pattern
             out=$(curl -s -o /dev/null -D - "http://localhost:8080$1")
@@ -240,6 +249,58 @@ jobs:
           asset=$(docker exec web sh -c 'ls /usr/share/nginx/html/assets/*.js | head -1' | sed 's|/usr/share/nginx/html||')
           expect "$asset" 200 'cache-control: public, max-age=31536000, immutable'
           expect /assets/no-such-file.js 404
+          expect /config.js 200 'cache-control: no-cache'
+          expect /config.js 200 'content-type: application/javascript'
+          for page in index live-office character-designer radio; do
+            docker exec web grep -q 'src="/config.js"' "/usr/share/nginx/html/$page.html" || { echo "$page.html does not load /config.js"; exit 1; }
+          done
+
+      - name: The web image runs as a numeric non-root user
+        run: |
+          docker image inspect -f '{{.Config.User}}' pixel-index-web | grep -Ex '[1-9][0-9]*'
+          docker exec web id -u | grep -Ex '[1-9][0-9]*'
+
+      # The point of the runtime config: the same image, started twice, has a
+      # real browser call a different API each time — and never the address
+      # baked in by the build argument above.
+      - name: One web image calls whichever API it was started with
+        run: |
+          docker run -d --name web2 -p 8082:8080 $HARDENED -e API_BASE_URL=http://localhost:9002 pixel-index-web
+          for i in $(seq 1 30); do curl -fsS http://localhost:8082/healthz >/dev/null && break; sleep 1; done
+          mkdir "$RUNNER_TEMP/stub"
+          for api in 9001 9002; do
+            python3 -u -m http.server "$api" --directory "$RUNNER_TEMP/stub" > "$RUNNER_TEMP/$api.log" 2>&1 &
+          done
+          sleep 1
+          calls() { grep -c 'GET /api/v1/' "$RUNNER_TEMP/$1.log" || true; }
+          visit() { google-chrome --headless --no-sandbox --virtual-time-budget=10000 --dump-dom "$1" > /dev/null; }
+          visit http://localhost:8080/
+          echo "first container: 9001 got $(calls 9001) calls, 9002 got $(calls 9002)"
+          # One test per line: `bash -e` ignores a failure on the left of `&&`.
+          [ "$(calls 9001)" -gt 0 ]
+          [ "$(calls 9002)" -eq 0 ]
+          first=$(calls 9001)
+          visit http://localhost:8082/
+          echo "second container: 9001 got $(calls 9001) calls, 9002 got $(calls 9002)"
+          [ "$(calls 9001)" -eq "$first" ]
+          [ "$(calls 9002)" -gt 0 ]
+
+      # So the page falls back to the address the image was built with.
+      - name: The web image started without API_BASE_URL sets no URL
+        run: |
+          docker run -d --name web3 -p 8083:8080 $HARDENED pixel-index-web
+          for i in $(seq 1 30); do curl -fsS http://localhost:8083/healthz >/dev/null && break; sleep 1; done
+          config=$(curl -fsS http://localhost:8083/config.js)
+          echo "$config"
+          [ "$config" = 'window.__PIXEL_INDEX_CONFIG__ = {};' ]
+
+      - name: The web image refuses an unsafe or malformed API_BASE_URL
+        run: |
+          for bad in 'api.example.com' 'javascript:alert(1)' 'https://api.example.com/' 'https://a"};alert(1);//' $'https://api.example.com\nalert(1)'; do
+            if out=$(timeout 20 docker run --rm -e API_BASE_URL="$bad" pixel-index-web 2>&1); then echo "accepted: $bad"; exit 1; fi
+            echo "$out" | grep -q 'API_BASE_URL must look like' || { echo "no clear message for: $bad"; echo "$out"; exit 1; }
+            echo "refused: $bad"
+          done
 
   renderer:
     name: Renderer integration tests
