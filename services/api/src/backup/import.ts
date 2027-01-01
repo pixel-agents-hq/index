@@ -65,6 +65,7 @@ import {
   importAsset,
   type ImportContext,
   importSoundtrack,
+  MAX_JSON_BYTES,
   MAX_MANIFEST_BYTES,
   readEntry,
   restoredCreatedAt,
@@ -151,6 +152,7 @@ async function importOneEntry(
   slug: string,
   actor: schema.User,
   reason: string | null,
+  maxLayoutBytes: number,
 ): Promise<EntryOutcome> {
   const { validator, pin } = upstream;
 
@@ -163,8 +165,9 @@ async function importOneEntry(
     return { ok: false, reason: `missing ${!layoutFile ? 'layout.json' : 'meta.json'}` };
   }
 
-  const raw = await layoutFile.async('string');
-  const metaRaw = await metaFile.async('string');
+  // Thrown errors (too large, damaged) are reported for this entry alone.
+  const raw = (await readEntry(zip, `${slug}/layout.json`, maxLayoutBytes)).toString('utf8');
+  const metaRaw = (await readEntry(zip, `${slug}/meta.json`, MAX_JSON_BYTES)).toString('utf8');
 
   let parsedLayout: unknown;
   let parsedMeta: unknown;
@@ -379,7 +382,7 @@ export function registerBackupImportRoutes(
 
         const context: ImportContext = { config, db, zip, actor, reason };
         const layouts = await importAll(entriesMatching(/^([^/]+)\/layout\.json$/), (slug) =>
-          importOneEntry(db, upstream, zip, slug, actor, reason),
+          importOneEntry(db, upstream, zip, slug, actor, reason, config.maxLayoutBytes),
         );
         const report: ImportReportBody = {
           schemaVersion: BACKUP_SCHEMA_VERSION,

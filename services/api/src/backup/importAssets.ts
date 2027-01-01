@@ -21,6 +21,7 @@
 
 import { Readable } from 'node:stream';
 import { isDeepStrictEqual } from 'node:util';
+import { crc32 } from 'node:zlib';
 
 import { knownFurnitureIds, withFormats } from '@pixel-index/layout-core';
 import { Ajv2020, type ValidateFunction } from 'ajv/dist/2020.js';
@@ -50,7 +51,7 @@ export interface ImportContext {
 }
 
 /** Far more than an entry's JSON needs; only there to stop a zip bomb. */
-const MAX_JSON_BYTES = 64 * 1024;
+export const MAX_JSON_BYTES = 64 * 1024;
 /** The same for manifest.json, which can list thousands of assets that were left out. */
 export const MAX_MANIFEST_BYTES = 5_000_000;
 
@@ -88,19 +89,45 @@ const validateAssetMeta = ajv.compile(assetMetaSchema);
 const validateSoundtrackEntry = ajv.compile(soundtrackSchema);
 
 /**
+ * The CRC-32 the zip declares for an entry. JSZip keeps it on an internal
+ * field only, as a signed number; a file added in memory has none.
+ */
+function declaredCrc32(file: JSZip.JSZipObject): number | undefined {
+  const crc32 = (file as unknown as { _data?: { crc32?: unknown } })._data?.crc32;
+  return typeof crc32 === 'number' ? crc32 >>> 0 : undefined;
+}
+
+/**
  * A zip entry's bytes, giving up as soon as they pass `maxBytes`. The size a
  * zip declares for an entry is the sender's claim, so it is counted instead.
+ *
+ * The CRC is checked here, over the bytes as they stream past, so a damaged
+ * zip is an error rather than different content. Not with JSZip's
+ * `checkCRC32`, which unpacks every entry when the zip is loaded, before any
+ * of these limits.
  */
 export async function readEntry(zip: JSZip, path: string, maxBytes: number): Promise<Buffer> {
   const file = zip.file(path);
   if (!file) throw ApiError.badRequest(`missing ${path}`);
   const chunks: Buffer[] = [];
   let size = 0;
-  // wrap(): JSZip streams with readable-stream 2, which has no async iterator.
-  for await (const chunk of new Readable().wrap(file.nodeStream()) as AsyncIterable<Buffer>) {
-    size += chunk.byteLength;
-    if (size > maxBytes) throw ApiError.badRequest(`${path} is larger than ${maxBytes} bytes`);
-    chunks.push(chunk);
+  let crc = 0;
+  try {
+    // wrap(): JSZip streams with readable-stream 2, which has no async iterator.
+    for await (const chunk of new Readable().wrap(file.nodeStream()) as AsyncIterable<Buffer>) {
+      size += chunk.byteLength;
+      if (size > maxBytes) throw ApiError.badRequest(`${path} is larger than ${maxBytes} bytes`);
+      crc = crc32(chunk, crc);
+      chunks.push(chunk);
+    }
+  } catch (error) {
+    if (error instanceof ApiError) throw error;
+    // A stored byte flipped in the deflate stream usually fails right here.
+    throw ApiError.badRequest(`${path} is damaged: it could not be unpacked`);
+  }
+  const expected = declaredCrc32(file);
+  if (expected !== undefined && crc !== expected) {
+    throw ApiError.badRequest(`${path} is damaged: its CRC does not match its content`);
   }
   return Buffer.concat(chunks);
 }

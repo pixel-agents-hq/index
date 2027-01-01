@@ -6,10 +6,11 @@ import { signAccessToken } from '../auth/tokens.js';
 import { createTestDatabase, type Harness } from '../db/test-support/harness.js';
 import type { EnvelopeBody } from '../errors.js';
 import { buildServer } from '../server.js';
-import { characterZip, petZip, simpleAssetZip } from '../test-support/assetZip.js';
+import { characterZip, petZip, simpleAssetZip, tinyPng } from '../test-support/assetZip.js';
 import { testConfig } from '../test-support/config.js';
 import { insertUser } from '../test-support/layouts.js';
 import type { PublicCustomAssetDetail } from './serialize.js';
+import { MAX_ASSET_NAME_LENGTH } from './submit.js';
 
 const config = testConfig({ writeRateLimit: { max: 1000, windowMs: 60_000 } });
 const fakePool = { query: async () => ({ rows: [] }) };
@@ -183,6 +184,62 @@ describe('POST /api/v1/assets — assetKind auto-detection from zip contents (#1
     const zip = await simpleAssetZip('STORAGE_SHELF', { category: 'storage' });
     const response = await submit('', zip, { authorization: `Bearer ${accessToken}` });
     expect(response.statusCode).toBe(422);
+  });
+});
+
+describe('POST /api/v1/assets — what a backup could not restore (#153)', () => {
+  it('rejects two variants with the same id, even with PNGs of different sizes', async () => {
+    const { accessToken } = await tokenFor({ username: 'duplicate-variant-uploader' });
+    const zip = new JSZip();
+    zip.file(
+      'manifest.json',
+      JSON.stringify({
+        id: 'TWIN_DESK',
+        name: 'Twin Desk',
+        category: 'desks',
+        type: 'group',
+        groupType: 'rotation',
+        members: [
+          { type: 'asset', id: 'TWIN_DESK_FRONT', file: 'a.png', width: 16, height: 16, footprintW: 1, footprintH: 1, orientation: 'front' },
+          { type: 'asset', id: 'TWIN_DESK_FRONT', file: 'b.png', width: 16, height: 32, footprintW: 1, footprintH: 2, orientation: 'side' },
+        ],
+      }),
+    );
+    zip.file('a.png', tinyPng(16, 16));
+    zip.file('b.png', tinyPng(16, 32));
+
+    const response = await submit('', await zip.generateAsync({ type: 'nodebuffer' }), {
+      authorization: `Bearer ${accessToken}`,
+    });
+    expect(response.statusCode).toBe(422);
+    expect(response.json<EnvelopeBody>().issues).toEqual([
+      expect.objectContaining({ message: expect.stringContaining('"TWIN_DESK_FRONT"') as string }),
+    ]);
+    const lookup = await app.inject({ method: 'GET', url: '/api/v1/assets/TWIN_DESK' });
+    expect(lookup.statusCode).toBe(404);
+  });
+
+  it(`accepts a name of ${MAX_ASSET_NAME_LENGTH} characters and rejects a longer one`, async () => {
+    const { accessToken } = await tokenFor({ username: 'long-name-uploader' });
+    const longest = await submit('', await simpleAssetZip('LONG_NAME', { name: 'n'.repeat(MAX_ASSET_NAME_LENGTH) }), {
+      authorization: `Bearer ${accessToken}`,
+    });
+    expect(longest.statusCode).toBe(201);
+
+    for (const name of ['n'.repeat(MAX_ASSET_NAME_LENGTH + 1), 'n'.repeat(70_000)]) {
+      const response = await submit('', await simpleAssetZip('TOO_LONG_NAME', { name }), {
+        authorization: `Bearer ${accessToken}`,
+      });
+      expect(response.statusCode).toBe(422);
+      expect(response.json<EnvelopeBody>().issues).toEqual([
+        expect.objectContaining({ path: '/name', message: expect.stringContaining(`at most ${MAX_ASSET_NAME_LENGTH}`) as string }),
+      ]);
+    }
+    const pet = await submit('', await petZip('LONG_NAMED_PET', 'p'.repeat(MAX_ASSET_NAME_LENGTH + 1)), {
+      authorization: `Bearer ${accessToken}`,
+    });
+    expect(pet.statusCode).toBe(422);
+    expect(pet.json<EnvelopeBody>().issues?.[0]?.path).toBe('/name');
   });
 });
 
