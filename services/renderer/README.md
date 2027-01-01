@@ -126,6 +126,10 @@ can never occupy a render slot.
 upstream pin, in-flight count and concurrency — because a health check that always
 returns 200 is how a container stays in a load balancer while broken.
 
+Neither watches Vite. If Vite or the browser dies, the service logs why and exits with
+`1`, because it cannot render without them and relaunches neither. Whatever runs it has to
+restart it, as `docker-compose.yml` and the Helm chart do.
+
 ## Configuration
 
 Environment only. No hostname or path is compiled in.
@@ -234,7 +238,7 @@ Each of these is invisible until it bites:
 
 `SIGTERM`/`SIGINT` close the HTTP server, then the browser, then the Vite process
 group — Chromium and Vite process counts return to baseline, and the container stops in
-under half a second with exit `0`.
+under half a second with exit `0`. Requests in flight are cut off, not waited for.
 
 ## Local development
 

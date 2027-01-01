@@ -38,8 +38,8 @@ spec:
             httpGet: { path: /health, port: http }
             periodSeconds: 5
             failureThreshold: 60
-          # /ready rather than /health: it reports whether the browser is alive,
-          # and the service never relaunches one that died.
+          # /ready rather than /health: it reports whether the browser is connected.
+          # The service exits by itself when the browser or Vite dies.
           livenessProbe:
             httpGet: { path: /ready, port: http }
             periodSeconds: 10

@@ -92,7 +92,15 @@ export function freePort(): Promise<number> {
   });
 }
 
-export async function startDevServer(upstreamDir?: string): Promise<DevServer> {
+/**
+ * `onExit` hears about Vite dying after startup without `stop()` being called.
+ * What to do about it is the caller's decision: the service exits, the harness
+ * finishes its report.
+ */
+export async function startDevServer(
+  upstreamDir?: string,
+  onExit?: (error: Error) => void,
+): Promise<DevServer> {
   const upstream = resolveUpstreamDir(upstreamDir);
   const webviewDir = path.join(upstream, 'webview-ui');
 
@@ -121,8 +129,18 @@ export async function startDevServer(upstreamDir?: string): Promise<DevServer> {
     },
   );
 
+  let stopped = false;
+  const stop = (): void => {
+    stopped = true;
+    process.off('exit', stop);
+    killGroup(child);
+  };
+  // In its own group, Vite would outlive a process.exit() that skips stop().
+  process.on('exit', stop);
+
   const url = await new Promise<string>((resolve, reject) => {
     let buffer = '';
+    let started = false;
     const timer = setTimeout(
       () => reject(new Error(`Vite dev server did not start in time. Output so far:\n${buffer}`)),
       DEV_STARTUP_TIMEOUT_MS,
@@ -132,6 +150,7 @@ export async function startDevServer(upstreamDir?: string): Promise<DevServer> {
       const url = extractDevServerUrl(buffer);
       if (url) {
         clearTimeout(timer);
+        started = true;
         resolve(url);
       }
     };
@@ -144,17 +163,19 @@ export async function startDevServer(upstreamDir?: string): Promise<DevServer> {
       // where the message matters most, and "exited with code null" is the
       // least useful thing it could say.
       const how = code === null ? `was killed by ${signal ?? 'an unknown signal'}` : `exited with code ${code}`;
-      reject(new Error(`Vite dev server ${how}:\n${buffer}`));
+      const error = new Error(`Vite dev server ${how}:\n${buffer}`);
+      if (!started) reject(error);
+      else if (!stopped) onExit?.(error);
     });
   }).catch((error: unknown) => {
-    stop(child);
+    stop();
     throw error;
   });
 
-  return { url, stop: () => stop(child) };
+  return { url, stop };
 }
 
-function stop(child: ChildProcess): void {
+function killGroup(child: ChildProcess): void {
   if (child.pid === undefined) return;
   try {
     // Negative pid = the whole process group, so nothing is left behind holding

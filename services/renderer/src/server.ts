@@ -59,6 +59,9 @@ export async function buildServer({
   const app = Fastify({
     // Refuse an oversized body at the socket, before it is parsed or validated.
     bodyLimit: config.maxLayoutBytes,
+    // Or close() waits for renders in flight, and then over a minute for the
+    // keep-alive connections they came in on, until the container is killed.
+    forceCloseConnections: true,
     logger: { level: process.env.LOG_LEVEL ?? 'info' },
   });
 
