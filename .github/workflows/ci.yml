@@ -11,6 +11,10 @@ on:
   push:
     branches: [main, develop]
 
+# Only `publish` adds to this.
+permissions:
+  contents: read
+
 jobs:
   validate:
     name: Validate layouts
@@ -406,8 +410,10 @@ jobs:
           build() { # component, Dockerfile, further arguments
             local component=$1 file=$2; shift 2
             docker buildx build -f "$file" --metadata-file "$RUNNER_TEMP/$component.json" \
-              --output "type=image,name=localhost:5001/pixel-index-$component,push=true,compression=uncompressed" \
-              "$@" . > "$RUNNER_TEMP/$component.log" 2>&1
+              --output "type=image,name=localhost:5001/pixel-index-$component,push=true" \
+              --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+              --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+              --provenance=false "$@" . > "$RUNNER_TEMP/$component.log" 2>&1
           }
           build api services/api/Dockerfile --build-arg "API_COMMIT=$GITHUB_SHA" & api=$!
           build renderer services/renderer/Dockerfile & renderer=$!
@@ -555,6 +561,28 @@ jobs:
             kubectl -n pixel-index logs "deploy/pixel-index-$component" --tail=100 || true
           done
 
+      # `publish` pushes these files, so what it publishes is what ran above,
+      # down to the digest. A rebuild could differ: base image tags move.
+      - name: Save the tested images
+        run: |
+          for component in api renderer web; do
+            digest=$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/$component.json")
+            skopeo copy --preserve-digests --src-tls-verify=false \
+              "docker://localhost:5001/pixel-index-$component@$digest" "dir:$RUNNER_TEMP/images/$component"
+          done
+          du -sh "$RUNNER_TEMP"/images/*
+
+      - name: Hand the tested images to the publish job
+        if: github.event_name == 'push' && github.repository == 'pixel-agents-hq/index'
+        uses: actions/upload-artifact@v4
+        with:
+          name: images
+          path: ${{ runner.temp }}/images
+          compression-level: 0 # The layers already are.
+          retention-days: 7
+          overwrite: true # By a re-run of this job.
+          if-no-files-found: error
+
   renderer:
     name: Renderer integration tests
     runs-on: ubuntu-latest
@@ -658,3 +686,120 @@ jobs:
       - name: Python client tests, with the command found on the PATH
         working-directory: packages/pixatar/python
         run: pytest
+
+  publish:
+    name: Publish images and chart
+    # Every other job in this file. Add new ones here.
+    needs:
+      - validate
+      - markdown
+      - lint
+      - test
+      - api-e2e
+      - web-docker-build
+      - helm-chart
+      - helm-install
+      - renderer
+      - pixatar-python
+    # Skipped on pull requests and in forks. A push is to develop or main, see `on`.
+    if: github.event_name == 'push' && github.repository == 'pixel-agents-hq/index'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    # Advance main gives main a commit that develop already has. Two runs of one
+    # commit must not both find its images missing.
+    concurrency:
+      group: publish-${{ github.sha }}
+      cancel-in-progress: false
+    env:
+      REGISTRY: ghcr.io/pixel-agents-hq
+      # Flux deploys the highest version of a channel. Run numbers only go up, so
+      # an older run that finishes late changes nothing. They belong to this
+      # file's name: after renaming it, they start at 1 again.
+      VERSION: 0.1.0-${{ github.ref_name }}.${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to the registry
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          echo "$TOKEN" | helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      # Nothing published is ever replaced: not an image of this commit, which
+      # staging may already run, and not this chart version, if this is a re-run.
+      - name: Look up what is already published
+        id: published
+        run: |
+          digest() { # image or chart:tag; prints nothing if it does not exist
+            if skopeo inspect --raw --retry-times 3 "docker://$REGISTRY/$1" > "$RUNNER_TEMP/manifest" 2> "$RUNNER_TEMP/error"; then
+              skopeo manifest-digest "$RUNNER_TEMP/manifest"
+            # GHCR can refuse access to a package that does not exist yet. If
+            # access is really missing, the push fails too.
+            elif ! grep -qiE 'manifest unknown|name unknown|denied|403 \(Forbidden\)' "$RUNNER_TEMP/error"; then
+              cat "$RUNNER_TEMP/error" >&2
+              return 1
+            fi
+          }
+          chart=$(digest "charts/pixel-index:$VERSION")
+          echo "chart=$chart" | tee -a "$GITHUB_OUTPUT"
+          missing=
+          for component in api renderer web; do
+            found=$(digest "pixel-index-$component:sha-$GITHUB_SHA")
+            echo "$component=$found" | tee -a "$GITHUB_OUTPUT"
+            [ -n "$found" ] || missing=true
+          done
+          echo "missing=$missing" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Fetch the images this run tested
+        if: steps.published.outputs.chart == '' && steps.published.outputs.missing
+        uses: actions/download-artifact@v4
+        with:
+          name: images
+          path: ${{ runner.temp }}/images
+
+      # The chart goes last: until it is there, nothing deploys.
+      - name: Publish the missing images, then the chart
+        if: steps.published.outputs.chart == ''
+        env:
+          api: ${{ steps.published.outputs.api }}
+          renderer: ${{ steps.published.outputs.renderer }}
+          web: ${{ steps.published.outputs.web }}
+        run: |
+          echo "### Chart $VERSION" >> "$GITHUB_STEP_SUMMARY"
+          for component in api renderer web; do
+            digest=${!component} origin=reused
+            if [ -z "$digest" ]; then
+              origin=new
+              skopeo copy --preserve-digests --retry-times 3 "dir:$RUNNER_TEMP/images/$component" \
+                "docker://$REGISTRY/pixel-index-$component:sha-$GITHUB_SHA"
+              digest=$(skopeo manifest-digest "$RUNNER_TEMP/images/$component/manifest.json")
+            fi
+            component=$component digest=$digest yq -i \
+              '.images[strenv(component)].digest = strenv(digest)' charts/pixel-index/values.yaml
+            echo "- $component: \`$digest\` ($origin)" >> "$GITHUB_STEP_SUMMARY"
+          done
+          helm package charts/pixel-index --version "$VERSION" --app-version "$GITHUB_SHA" -d "$RUNNER_TEMP"
+          helm push "$RUNNER_TEMP/pixel-index-$VERSION.tgz" "oci://$REGISTRY/charts"
+
+  deployed:
+    name: The environment runs this commit
+    # A job of its own, so that a re-run only waits. On develop this check is
+    # also what holds Advance main back until staging runs the commit.
+    needs: publish
+    # Skipped while there is no staging environment. Production must have one.
+    if: github.ref_name == 'main' || vars.STAGING_API_BASE_URL != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Wait until /api/v1/meta reports this commit or a newer one
+        env:
+          API_BASE_URL: ${{ github.ref_name == 'main' && vars.PRODUCTION_API_BASE_URL || github.ref_name == 'develop' && vars.STAGING_API_BASE_URL || '' }}
+          COMMIT: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: node tools/wait-for-deployment.mjs

@@ -60,6 +60,9 @@ never doing so is what makes staging a staging environment; a `push: develop` tr
 the promotion would make `main` track `develop` continuously, which is the same as not
 having one.
 
+A push to either branch also publishes the images and the Helm chart that the Kubernetes
+deployments follow, see [Published versions](#published-versions).
+
 Everything below this section — the three config surfaces, Traefik/Caddy/nginx examples —
 applies identically to a production deployment and a staging one; run through it twice,
 once per environment, pointing each at its own hostnames and its own `.env`.
@@ -95,13 +98,14 @@ hosted frontends need to know is *where that API lives*.
 
 ### (a) GitHub Actions — the Pages build
 
-Set both at **Settings → Secrets and variables → Actions → Variables** (the
-*Variables* tab, not *Secrets* — neither value is secret, and a secret would be masked
+Set them at **Settings → Secrets and variables → Actions → Variables** (the
+*Variables* tab, not *Secrets* — none of these values is secret, and a secret would be masked
 in logs for no benefit).
 
 | Name | Required | Example shape | Notes |
 |---|---|---|---|
 | `PRODUCTION_API_BASE_URL` | Yes, for a working Pages site | `https://api.example.com` | Origin only, no trailing slash. Baked into the bundle as `VITE_API_BASE_URL`. Also read by `vendor-update.yml` — see below. |
+| `STAGING_API_BASE_URL` | No | `https://api-staging.example.com` | Origin only, no trailing slash. `ci.yml` waits there for each push to `develop` to be deployed. Unset skips that check. |
 | `PAGES_BASE_PATH` | No | `/` | Only when Pages serves this site from the **root**. Unset for any `/<repo>/` subpath, including under a user-site custom domain — see below. |
 
 **`PRODUCTION_API_BASE_URL` is the shared name for every workflow that builds the SPA**,
@@ -210,6 +214,9 @@ own `<slug>/{layout.json,meta.json}` shape — and uploads it as a 90-day workfl
 Unlike `vendor-update.yml` there is no `seed/`-only fallback: a backup of four demo
 layouts is not a backup of production, so the job refuses outright with no
 `PRODUCTION_API_BASE_URL` set rather than quietly running against nothing.
+
+**A fourth reader: `ci.yml`.** After a push to `main` it waits until this API runs the
+pushed commit, see [Published versions](#published-versions). Unset fails that check.
 
 **`BACKUP_API_KEY` — a repository *secret*, and a different kind of secret than
 `VENDOR_UPDATE_TOKEN`/`ADVANCE_MAIN_TOKEN` below.** Those two are GitHub PATs — credentials
@@ -489,6 +496,8 @@ authenticated CLI — none of it can be committed.
 
 ```bash
 gh variable set PRODUCTION_API_BASE_URL --body "https://api.example.com"
+# Once staging deploys by itself:
+gh variable set STAGING_API_BASE_URL --body "https://api-staging.example.com"
 # Only if Pages serves this site from the ROOT (skip for any /<repo>/ subpath —
 # including under a custom domain on your user site, which keeps the subpath):
 gh variable set PAGES_BASE_PATH --body "/"
@@ -663,6 +672,19 @@ curl -sL -o /dev/null -w '%{url_effective}\n' https://<user>.github.io/pixel-ind
 
 The same applies to any other redirect in front of the site.
 
+**8. GitHub — make the packages public**, once, after the first push to `develop` has
+published them. New packages are private, and only an organisation owner can change that.
+For each of `pixel-index-api`, `pixel-index-renderer`, `pixel-index-web` and
+`charts/pixel-index`: organisation → **Packages** → the package → **Package settings** →
+**Change visibility** → **Public**. This cannot be undone. If **Public** is not offered,
+allow it first under the organisation's **Settings → Packages**. Until then a cluster
+needs a pull secret, for the chart and for the images (`imagePullSecrets`). To verify,
+without being logged in to ghcr.io:
+
+```bash
+helm show chart oci://ghcr.io/pixel-agents-hq/charts/pixel-index --version '>=0.1.0-develop.0'
+```
+
 ## What you're actually proxying
 
 Two origins, both plain HTTP inside the compose network:
@@ -836,13 +858,16 @@ The remaining settings from [the table above](#c-the-self-hosted-backend--env) a
 [`values.yaml`](../charts/pixel-index/values.yaml). Quote Discord ids: YAML reads a bare
 one as a number, and the chart rejects it.
 
-**3. Install.** Images are referenced by digest only. A packaged chart has the digests
-written in. This repository's own copy does not, so to install from a checkout, build and
-push the three images, then set each `images.<component>.repository` and `.digest`.
+**3. Install** a [published version](#published-versions):
 
 ```bash
-helm upgrade --install pixel-index ./charts/pixel-index -n pixel-index -f my-values.yaml
+helm upgrade --install pixel-index oci://ghcr.io/pixel-agents-hq/charts/pixel-index \
+  --version 0.1.0-main.123 -n pixel-index -f my-values.yaml
 ```
+
+Images are referenced by digest only. A published chart has the digests written in. This
+repository's own copy does not, so to install from a checkout, build and push the three
+images, then set each `images.<component>.repository` and `.digest`.
 
 Worth knowing:
 
@@ -864,9 +889,44 @@ Worth knowing:
 - **`web.enabled: false`** leaves the frontend out, for a gallery hosted on GitHub Pages or
   Vercel.
 
+### Published versions
+
+Every push to `develop` or `main` publishes to `ghcr.io/pixel-agents-hq`, once all of CI
+has passed:
+
+| What | Name |
+|---|---|
+| Chart, from `develop` | `charts/pixel-index`, version `0.1.0-develop.<run number>` |
+| Chart, from `main` | `charts/pixel-index`, version `0.1.0-main.<run number>` |
+| Images | `pixel-index-{api,renderer,web}:sha-<commit>` |
+
+- **The images are the ones CI tested**, not a rebuild. **Advance main** gives `main` a
+  commit that `develop` has already published, so production gets staging's images, by
+  digest.
+- **Nothing published is replaced.** Re-running a workflow run publishes only what is
+  missing. The chart goes last, so a run that fails halfway deploys nothing.
+- **The highest version in a channel is the newest push.** To deploy automatically, follow
+  one channel. With Flux, that is an `OCIRepository` with `semver: '>=0.1.0-main.0'` and
+  `semverFilter: '^0\.1\.0-main\.\d+$'`.
+
+CI then waits up to 25 minutes for the environment's `/api/v1/meta` to report the pushed
+commit or a newer one. On `develop`, **Advance main** refuses to run until that check
+passes. If it times out, fix the deployment and re-run the failed job: it only waits again.
+
+**To roll back**, pin an earlier version of the channel: `--version` with Helm, or
+`ref: { tag: 0.1.0-main.122 }` in place of the `semver` fields with Flux. Each version names
+its images by digest, so this restores exactly what ran before, except for the database
+schema. Remove the pin to follow the channel again. While it is there, the check above fails
+on every push, because nothing new is deployed.
+
+`cleanup-packages.yml` deletes old versions every week. It keeps every `main` chart, the
+newest 50 `develop` charts and any younger than 90 days, and all the images those charts
+name. Do not pin staging to a version older than that. Started by hand, the workflow only
+lists what it would delete, unless you clear **dry_run**.
+
 ### Packaging the chart
 
-These are the only values that change per release:
+CI does this for the published versions. These are the only values that change per release:
 
 | Where | Value |
 |---|---|
