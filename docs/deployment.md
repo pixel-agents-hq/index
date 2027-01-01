@@ -265,6 +265,75 @@ rotation here is deterministic and immediate: generate a new value with the comm
 set it on both sides, redeploy. The old value stops working the instant the API restarts
 with the new one.
 
+**Restoring a backup.** Artifacts expire after 90 days, so keep a copy of any you may need
+for longer. Find the run and download it:
+
+```bash
+gh run list --workflow backup.yml --status success
+gh run download <run-id> -D backup   # writes backup/<artifact name>/backup.zip
+```
+
+`POST /api/v1/admin/backup/import` takes that `backup.zip`. It needs the session of an admin
+(`DISCORD_ADMIN_IDS`), and the site has no page for it, so send it from the browser console:
+
+1. Log in as an admin on the site whose API you are restoring into.
+2. Open the developer tools console, paste this, and press Enter. The browser may first ask
+   you to type `allow pasting`:
+
+   ```js
+   {
+     const input = Object.assign(document.createElement('input'), { type: 'file', accept: '.zip' });
+     input.style = 'position:fixed;top:0;left:0;z-index:99999;padding:1em;background:#fff;color:#000';
+     input.onchange = async () => {
+       input.remove();
+       // On focus the page calls /me with its current access token. Read it from that call.
+       const realFetch = window.fetch;
+       let me, authorization;
+       window.fetch = (url, init) => {
+         if (String(url).endsWith('/api/v1/me')) [me, authorization] = [url, init.headers.authorization];
+         return realFetch(url, init);
+       };
+       window.dispatchEvent(new Event('focus'));
+       window.fetch = realFetch;
+       if (!authorization) return console.error('No access token seen, nothing was sent. Log in and try again.');
+
+       const url = me.replace(/me$/, 'admin/backup/import?reason=restore');
+       if (!confirm(`Import ${input.files[0].name} into ${new URL(url).host}?`)) return;
+       const headers = { authorization, 'content-type': 'application/zip' };
+       const response = await fetch(url, { method: 'POST', headers, body: input.files[0] });
+       console.log(response.status, await response.text());
+     };
+     document.body.append(input);
+   }
+   ```
+
+3. Click the file input that appears in the top left corner, pick `backup.zip`, and check the
+   host in the prompt before you confirm.
+
+The snippet uses the page's own access token and never displays it. That token lasts 15
+minutes by default, and the page renews it. Do not copy tokens out of the browser. Do not
+spend the stored refresh token either: it rotates on use, so that would log you out.
+
+The console prints the status and a report, such as
+`200 {"schemaVersion":1,"created":3,"updated":1,"failed":[]}`:
+
+- `created` and `updated` count the layouts that were new and the ones that were overwritten.
+- `failed` lists each rejected layout with the reason. The others are still imported, so a
+  `200` alone does not mean that everything was restored.
+- All zero and nothing failed means the wrong zip. The one GitHub's website downloads has
+  `backup.zip` inside it: unpack that first.
+- `401` means the token expired: reload the page and paste again. `403` means the account is
+  not an admin, or not a member of the configured Discord server.
+
+What the import does:
+
+- **It matches by slug and overwrites** content, title, description, author, tags and
+  visibility. Anything edited since the backup is lost, and a layout deleted
+  or hidden since comes back. Layouts that are not in the zip stay as they are. Repeating an import is safe.
+- **It does not restore `createdAt`.** New layouts get the time of the import.
+- **It covers only layouts.** Custom assets, soundtracks, users, reports and the audit log are
+  not in the backup. Those need a dump of the database (`pg_dump`).
+
 The static renderer gate is not the only candidate-pin check. The workflow also builds
 the web SPA at its real Pages subpath and drives the layout detail page in Chromium with
 the candidate's bundled default layout. It requires a painted canvas, upstream activity
