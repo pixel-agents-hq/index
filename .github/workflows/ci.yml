@@ -276,11 +276,23 @@ jobs:
           visit() { google-chrome --headless --no-sandbox --virtual-time-budget=10000 --dump-dom "$1" > /dev/null; }
           visit http://localhost:8080/
           echo "first container: 9001 got $(calls 9001) calls, 9002 got $(calls 9002)"
-          [ "$(calls 9001)" -gt 0 ] && [ "$(calls 9002)" -eq 0 ]
+          # One test per line: `bash -e` ignores a failure on the left of `&&`.
+          [ "$(calls 9001)" -gt 0 ]
+          [ "$(calls 9002)" -eq 0 ]
           first=$(calls 9001)
           visit http://localhost:8082/
           echo "second container: 9001 got $(calls 9001) calls, 9002 got $(calls 9002)"
-          [ "$(calls 9001)" -eq "$first" ] && [ "$(calls 9002)" -gt 0 ]
+          [ "$(calls 9001)" -eq "$first" ]
+          [ "$(calls 9002)" -gt 0 ]
+
+      # So the page falls back to the address the image was built with.
+      - name: The web image started without API_BASE_URL sets no URL
+        run: |
+          docker run -d --name web3 -p 8083:8080 $HARDENED pixel-index-web
+          for i in $(seq 1 30); do curl -fsS http://localhost:8083/healthz >/dev/null && break; sleep 1; done
+          config=$(curl -fsS http://localhost:8083/config.js)
+          echo "$config"
+          [ "$config" = 'window.__PIXEL_INDEX_CONFIG__ = {};' ]
 
       - name: The web image refuses an unsafe or malformed API_BASE_URL
         run: |
