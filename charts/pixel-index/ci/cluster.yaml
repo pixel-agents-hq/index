@@ -1,11 +1,6 @@
-# What the install test in .github/workflows/ci.yml expects around the release: a
-# namespace as strict as a real one, Postgres, and one probe pod on each side of
-# the network policies.
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: pixel-index
-  labels: { pod-security.kubernetes.io/enforce: restricted }
+# What the install test in .github/workflows/ci.yml expects around the release:
+# Postgres, a namespace's usual limits, and one probe pod on each side of the
+# network policies. namespaces.yaml goes first.
 ---
 # Rejects any container without resource requests.
 apiVersion: v1
@@ -67,11 +62,6 @@ spec:
       volumeMounts: [{ name: data, mountPath: /var/lib/postgresql/data }]
   volumes: [{ name: data, emptyDir: {} }]
 ---
-# Plays the ingress controller: ci/values.yaml's ingressFrom names this namespace.
-apiVersion: v1
-kind: Namespace
-metadata: { name: ingress }
----
 apiVersion: v1
 kind: Pod
 metadata: { name: probe, namespace: ingress }
@@ -79,11 +69,7 @@ spec:
   containers:
     - { name: probe, image: 'busybox:1.37', command: [sleep, infinity] }
 ---
-# Plays everyone else. It also listens, as a target for the egress checks.
-apiVersion: v1
-kind: Namespace
-metadata: { name: outside }
----
+# It also listens, as a target for the egress checks.
 apiVersion: v1
 kind: Pod
 metadata: { name: probe, namespace: outside }

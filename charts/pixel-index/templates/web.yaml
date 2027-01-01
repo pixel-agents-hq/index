@@ -42,6 +42,9 @@ spec:
           readinessProbe:
             httpGet: { path: /healthz, port: http }
             periodSeconds: 5
+          lifecycle:
+            # Keep serving while the pod is being taken out of load balancing.
+            preStop: { sleep: { seconds: 5 } }
           resources:
             {{- toYaml .Values.web.resources | nindent 12 }}
           volumeMounts:

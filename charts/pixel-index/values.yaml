@@ -61,8 +61,11 @@ discord:
   membershipCacheTtlMs: 60000
 
 api:
-  # Take the client address from X-Forwarded-For, so rate limits count clients
-  # rather than the proxy. Set to false only if no proxy is in front of the API.
+  # Whose X-Forwarded-For to believe; rate limits count the address it yields.
+  # Set it to the addresses your proxies connect from, as comma-separated IPs and
+  # CIDR ranges, e.g. 10.42.0.0/16. `true` believes the whole header from anyone:
+  # unless the outermost proxy replaces what clients send, they can evade the
+  # limits. `false` ignores the header, for an API with no proxy in front.
   trustProxy: true
   resources:
     requests: { cpu: 50m, memory: 256Mi }

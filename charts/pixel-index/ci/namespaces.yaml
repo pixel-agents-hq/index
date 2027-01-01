@@ -1,0 +1,16 @@
+# As strict as a real one: the chart is installed here.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: pixel-index
+  labels: { pod-security.kubernetes.io/enforce: restricted }
+---
+# Plays the ingress controller: values.yaml's ingressFrom names this namespace.
+apiVersion: v1
+kind: Namespace
+metadata: { name: ingress }
+---
+# Plays everyone else.
+apiVersion: v1
+kind: Namespace
+metadata: { name: outside }
